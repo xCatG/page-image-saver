@@ -12,6 +12,7 @@ build/
 *.zip
 *.crx
 *.pem
+/keyz
 
 # IDE and editor files
 .idea/

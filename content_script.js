@@ -2539,7 +2539,7 @@ function capturePageProductEvidence(config = null) {
     return {...globalThis.PageImageSaverHelpers.captureProductEvidence([], microdata), facts};
   }
 
-  if (window.location.hostname === 'www.wakudoki.ne.jp' &&
+  if (window.location.hostname === globalThis.PageImageSaverHelpers.SITE_HOSTS.shirohato &&
       window.location.pathname.startsWith('/productdetail/')) {
     const jsonld = captureJsonLd();
     const canonical = document.querySelector('link[rel="canonical"]')?.href;
@@ -2560,7 +2560,7 @@ function capturePageProductEvidence(config = null) {
           url: 'validated link[rel=canonical]', colors: '#js-main-slider [data-variation-name1]',
         size: '.spec tr: サイズ td (offered range, not stock)'}}};
   }
-  if (['www.primadonna.com', 'www.mariejo.com'].includes(window.location.hostname) &&
+  if (globalThis.PageImageSaverHelpers.SITE_HOSTS.vanDeVelde.includes(window.location.hostname) &&
       window.location.pathname.includes('/p/')) {
     const scripts = document.querySelectorAll('script#__NEXT_DATA__');
     if (scripts.length !== 1) throw globalThis.PageImageSaverHelpers.productEvidenceError('VDV product: missing or ambiguous Next data');
@@ -2991,7 +2991,7 @@ async function inspectTakeoverPage(config, mode = 'capture', expect = null, chal
   }
   if (config.domain === 'www.lisecharmel.com')
     listingCards = globalThis.PageImageSaverHelpers.liseCharmelListingProducts(listingCards);
-  if (config.domain === 'www.wakudoki.ne.jp')
+  if (config.domain === globalThis.PageImageSaverHelpers.SITE_HOSTS.shirohato)
     listingCards = listingCards.map(card => ({...card,
       url: globalThis.PageImageSaverHelpers.shirohatoListingUrl(card.url)}));
   if (config.domain === 'www.barenecessities.com') {

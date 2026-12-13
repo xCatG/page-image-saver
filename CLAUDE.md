@@ -44,7 +44,6 @@ Key message actions handled in `background.js`:
 - `saveImages` — upload selected images to configured storage
 - `captureVisibleTab` / `processScreenshot` — screenshot pipeline
 - `testConnection` — credential validation from settings page
-- `debugShowDownloadPaths` — debugging helper
 
 ### Dynamic Image Discovery
 
