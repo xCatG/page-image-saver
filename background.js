@@ -372,36 +372,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   image/screenshot upload handlers below. The receiver has no S3/R2 fallback.
 */
 
-//background.js
-// Debugging helper - will show a notification with download paths
-function showSavePathNotification(path) {
-  chrome.notifications.create({
-    type: 'basic',
-    iconUrl: 'icons/48.png',
-    title: 'Image Saved',
-    message: `File saved to:\n${path}`,
-    priority: 2
-  });
-}
-
-// Add a debug command to show download directory
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message.action === 'debugShowDownloadPaths') {
-    chrome.downloads.search({}, (downloads) => {
-      if (downloads && downloads.length > 0) {
-        // Get the most recent download
-        const recentDownload = downloads[0];
-        debugLog('MOST RECENT DOWNLOAD PATH:', recentDownload.filename);
-        // Show a notification with the path
-        showSavePathNotification(recentDownload.filename);
-        sendResponse({success: true, path: recentDownload.filename});
-      } else {
-        sendResponse({success: false, error: 'No downloads found'});
-      }
-    });
-    return true; // Keep the message channel open for async response
-  }
-});
 // Helper function to check if a URL is likely a tracking pixel
 function isTrackingPixel(url) {
   const trackingPatterns = [

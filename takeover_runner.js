@@ -2,7 +2,7 @@
  * same state machine can be exercised without a vendor or receiver connection. */
 (function(root) {
   'use strict';
-  const {comparableUrl, sameDocumentUrl, siteHooks} = root.PageImageSaverHelpers || require('./extension_helpers.js');
+  const {comparableUrl, sameDocumentUrl, siteHooks, SITE_HOSTS} = root.PageImageSaverHelpers || require('./extension_helpers.js');
   const KEY_VERSION = 1;
   const MAX_LISTINGS = 1000;
   const MAX_PRODUCTS = 10000;
@@ -56,33 +56,47 @@
       sameDocumentUrl(canonical(identity.product_url, run.domain), url);
   }
 
+  const scopeByDomain = new Map([
+    ['www.bravissimo.com', {
+      label: 'Bravissimo', exclude: /\b(swim(?:wear|suits?)?|bikini|sleepwear|nightwear|nightdress(?:es)?|pyjamas?|pajamas?|mens?|men['’]s|kids?|child(?:ren)?|sportswear|accessories|apparel)\b/i,
+      categories: ['Plunge Bra', 'Full Cup Bra', 'Balconette Bra', 'Brief', 'Thong', 'High Waisted Brief'],
+      evidence: 'productGroup evidence'
+    }],
+    [SITE_HOSTS.shirohato, {
+      label: 'Shirohato', exclude: /メンズ|男性|キッズ|子供|ジュニア|水着|ビキニ|パジャマ|ルームウェア|ナイトウェア|ストッキング|靴下|インナーシャツ|\b(swimwear|swimsuit|bikini|sleepwear|nightwear|pajamas?|pyjamas?|mens?|kids?|stockings?|socks?)\b/i,
+      categories: ['ワイヤーブラ', 'スタンダード', 'Tバック・Gスト', 'ガーターベルト'],
+      evidence: 'category evidence'
+    }],
+    ['www.barenecessities.com', {
+      label: 'Bare Necessities', exclude: /\b(swimwear|swimsuits?|swim|maillot de bain|sleepwear|nightwear|nightdress(?:es)?|pyjamas?|pajamas?|menswear|mens?|men's|men’s|kids?|child(?:ren)?(?:['’]?s)?(?:wear)?|ready.to.wear|apparel)\b/i,
+      categories: ['Bras', 'Panties']
+    }]
+  ]);
+
+  function classifySiteScope(scope, category, name) {
+    if (scope.exclude.test(`${category} ${name}`))
+      return {decision: 'exclude', reason: `${scope.label} out-of-scope product: ${category}; ${name}`};
+    const included = scope.categories.includes(category);
+    if (scope.evidence)
+      return {decision: included ? 'include' : 'review', reason: `${scope.label} ${scope.evidence}: ${category || 'missing'}`};
+    if (included || (category === 'Sexy Lingerie, Accessories' && /\bgarter belt\b/i.test(name)))
+      return {decision: 'include', reason: `Bare Necessities Shopify category: ${category}; ${name}`};
+  }
+
   function classifyTakeoverScope(product, config = null) {
     const name = String(product?.name || '').trim();
     const category = String(product?.category || '').trim();
-    if (config?.domain === 'www.bravissimo.com') {
-      const excluded = /\b(swim(?:wear|suits?)?|bikini|sleepwear|nightwear|nightdress(?:es)?|pyjamas?|pajamas?|mens?|men['’]s|kids?|child(?:ren)?|sportswear|accessories|apparel)\b/i.test(`${category} ${name}`);
-      if (excluded) return {decision: 'exclude', reason: `Bravissimo out-of-scope product: ${category}; ${name}`};
-      const included = ['Plunge Bra', 'Full Cup Bra', 'Balconette Bra', 'Brief', 'Thong', 'High Waisted Brief'].includes(category);
-      return {decision: included ? 'include' : 'review', reason: `Bravissimo productGroup evidence: ${category || 'missing'}`};
-    }
+    const domain = config?.domain;
+    const scope = scopeByDomain.get(domain);
+    // Bravissimo's domain rules take precedence over rendition resolver hooks.
+    if (domain === 'www.bravissimo.com') return classifySiteScope(scope, category, name);
     const scopeHook = siteHooks?.[config?.product?.renditionResolver]?.scope;
     if (scopeHook) return scopeHook(product);
-    if (config?.domain === 'www.wakudoki.ne.jp') {
-      const excluded = /メンズ|男性|キッズ|子供|ジュニア|水着|ビキニ|パジャマ|ルームウェア|ナイトウェア|ストッキング|靴下|インナーシャツ|\b(swimwear|swimsuit|bikini|sleepwear|nightwear|pajamas?|pyjamas?|mens?|kids?|stockings?|socks?)\b/i.test(`${category} ${name}`);
-      if (excluded) return {decision: 'exclude', reason: `Shirohato out-of-scope product: ${category}; ${name}`};
-      const included = ['ワイヤーブラ', 'スタンダード', 'Tバック・Gスト', 'ガーターベルト'].includes(category);
-      return {decision: included ? 'include' : 'review', reason: `Shirohato category evidence: ${category || 'missing'}`};
-    }
-    if (config?.domain === 'www.barenecessities.com') {
-      const excluded = /\b(swimwear|swimsuits?|swim|maillot de bain|sleepwear|nightwear|nightdress(?:es)?|pyjamas?|pajamas?|menswear|mens?|men's|men’s|kids?|child(?:ren)?(?:['’]?s)?(?:wear)?|ready.to.wear|apparel)\b/i.test(`${category} ${name}`);
-      if (excluded) return {decision: 'exclude', reason: `Bare Necessities out-of-scope product: ${category}; ${name}`};
-      if (['Bras', 'Panties'].includes(category) ||
-          (category === 'Sexy Lingerie, Accessories' && /\bgarter belt\b/i.test(name)))
-        return {decision: 'include', reason: `Bare Necessities Shopify category: ${category}; ${name}`};
-    }
+    const siteDecision = scope && classifySiteScope(scope, category, name);
+    if (siteDecision) return siteDecision;
     const evidence = category.toLowerCase();
     const title = name.toLowerCase();
-    const accessory = ['www.lisecharmel.com', 'www.primadonna.com', 'www.mariejo.com'].includes(config?.domain) &&
+    const accessory = (domain === 'www.lisecharmel.com' || SITE_HOSTS.vanDeVelde.includes(domain)) &&
       /\b(accessories|jewelry|jewellery|masks?|stockings?)\b/i.test(`${evidence} ${title}`);
     const excluded = accessory || /\b(swimwear|swimsuits?|swim|bikini|maillot de bain|sleepwear|nightwear|nightdress(?:es)?|pyjamas?|pajamas?|menswear|mens?|men's|men’s|ready.to.wear|apparel)\b/i.test(`${evidence} ${title}`);
     const intimate = /\b(lingerie|bras?|sports? bras?|panties|briefs|thongs|corsets?|bodies|bodysuits?|culottes?|soutiens?.gorge)\b/i.test(`${evidence} ${title}`);

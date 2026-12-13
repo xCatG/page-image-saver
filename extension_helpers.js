@@ -1,6 +1,11 @@
 (function(root) {
   'use strict';
 
+  const SITE_HOSTS = Object.freeze({
+    shirohato: 'www.wakudoki.ne.jp',
+    vanDeVelde: Object.freeze(['www.primadonna.com', 'www.mariejo.com'])
+  });
+
   function filenameFromUrl(url, fallback) {
     if (!url || typeof url !== 'string') {
       return fallback || `image_${Date.now()}.jpg`;
@@ -898,7 +903,7 @@
     const page = data?.props?.pageProps;
     const product = page?.product;
     const fail = reason => { throw productEvidenceError(`VDV product: ${reason}`); };
-    if (!['www.primadonna.com', 'www.mariejo.com'].includes(url.hostname) ||
+    if (!SITE_HOSTS.vanDeVelde.includes(url.hostname) ||
         url.protocol !== 'https:' || url.port || url.username || url.password) fail('invalid US page URL');
     if (page?.locale !== 'en-us') fail('locale is not en-us');
     if (!product || typeof product !== 'object') fail('missing product');
@@ -1036,7 +1041,7 @@
     const identity = (raw, label) => {
       let url; try { url = new URL(raw); } catch (_) { return fail(`${label}: invalid URL`); }
       const match = url.pathname.match(/^\/productdetail\/([a-z0-9]+(?:-[a-z0-9]+)*)\/1\/$/);
-      if (url.origin !== 'https://www.wakudoki.ne.jp' || url.username || url.password || !match)
+      if (url.origin !== `https://${SITE_HOSTS.shirohato}` || url.username || url.password || !match)
         fail(`${label}: invalid JP product URL`);
       return match[1];
     };
@@ -1061,7 +1066,7 @@
   // Keep every other query spelling intact so binding fails closed on unknown state.
   function shirohatoListingUrl(raw) {
     let url; try { url = new URL(raw); } catch (_) { return raw; }
-    if (url.origin !== 'https://www.wakudoki.ne.jp' || url.username || url.password ||
+    if (url.origin !== `https://${SITE_HOSTS.shirohato}` || url.username || url.password ||
         !/^\/productdetail\/[a-z0-9]+(?:-[a-z0-9]+)*\/1\/$/.test(url.pathname) || url.hash ||
         !/^\?bid=\d+$/.test(url.search)) return raw;
     url.search = '';
@@ -1075,7 +1080,7 @@
     return [...new Set(urls.map((raw, index) => {
       const image = `image ${index + 1}`;
       let url; try { url = new URL(raw); } catch (_) { return fail(`${image} is not an absolute URL`); }
-      if (url.protocol !== 'https:' || !['img.wakudoki.ne.jp','www.wakudoki.ne.jp'].includes(url.hostname) ||
+      if (url.protocol !== 'https:' || !['img.wakudoki.ne.jp', SITE_HOSTS.shirohato].includes(url.hostname) ||
           url.port || url.username || url.password) fail(`${image} has an unapproved origin`);
       if (url.search || url.hash) fail(`${image} has a query or fragment`);
       const file = url.pathname.slice('/Contents/ProductImages/0/'.length);
@@ -1242,6 +1247,7 @@
   }
 
   const helpers = {
+    SITE_HOSTS,
     siteHooks, wacoalJpUrl, wacoalJpProduct, wacoalJpGallery, wacoalJpNext,
     productEvidenceError, shirohatoProduct, shirohatoGallery, shirohatoListingUrl,
     liseCharmelGallery,
