@@ -1,0 +1,20 @@
+{
+  "domain": "sklep.gorsenia.pl",
+  "platform": "comarch",
+  "locale": "pl",
+  "market": "pl",
+  "currency": "PLN",
+  "colorVariantStrategy": "separate-url",
+  "listing": {
+    "enabled": false,
+    "reason": "Use the offline sitemap queue. The saved robots.txt disallows the listing's rel=next ?pageId= route."
+  },
+  "product": {
+    "pathPattern": "^/[^/]+,3,[0-9]+,[0-9]+$",
+    "pageSelector": ".product-details__image",
+    "allImagesSelector": ".product-details__image .productDetails-images--container:not(.slick-cloned) img.open-gallery[src]",
+    "galleryAttribute": "src",
+    "renditionResolver": "polish-catalog",
+    "lazyLoad": false
+  }
+}

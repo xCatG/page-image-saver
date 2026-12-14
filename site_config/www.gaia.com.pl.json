@@ -1,0 +1,28 @@
+{
+  "domain": "www.gaia.com.pl",
+  "platform": "magento-gaia",
+  "locale": "pl",
+  "market": "pl",
+  "currency": "PLN",
+  "colorVariantStrategy": "separate-url",
+  "listing": {
+    "inspector": "polish-catalog",
+    "productLinkSelector": "ul.products-grid li.product-list-item a.product-image[href]",
+    "pagination": {
+      "type": "numbered",
+      "nextSelector": ".pager-container a.next.i-next[href]"
+    },
+    "endCheck": {
+      "type": "explicit",
+      "selector": ".pager-container .pagination li.active:last-child > a"
+    }
+  },
+  "product": {
+    "pathPattern": "^/[^/]+$",
+    "pageSelector": ".product-essential .product-media",
+    "allImagesSelector": ".product-media .imageGallery a.thumbImage[href]",
+    "galleryAttribute": "href",
+    "renditionResolver": "polish-catalog",
+    "lazyLoad": false
+  }
+}

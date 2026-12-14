@@ -1,0 +1,128 @@
+[
+  {
+    "url": "https://www.ewa-michalak.pl/product-eng-2516-Bra-soft-black-BM-Luca.html",
+    "product": {
+      "@type": "Product",
+      "name": "Bra soft black BM Luca",
+      "productID": "mpn:2516",
+      "brand": {
+        "@type": "Brand",
+        "name": "Michalak"
+      },
+      "offers": [
+        {
+          "price": "62.29",
+          "priceCurrency": "EUR"
+        }
+      ]
+    },
+    "trait": "Czarny",
+    "swatch": null,
+    "images": [
+      "/hpeciai/bfea636fa7d05cf16b119cf8cadb286b/eng_pl_Bra-soft-black-BM-Luca-2516_3.webp",
+      "/hpeciai/44cce8c67ea7408902a65b9d932486ce/eng_pl_Bra-soft-black-BM-Luca-2516_2.webp",
+      "/hpeciai/887dfc7a8ff8a242c2c76bb3259bb1e6/eng_pl_Bra-soft-black-BM-Luca-2516_4.webp",
+      "/hpeciai/29707b58df1c17dadcfca369977aca84/eng_pl_Bra-soft-black-BM-Luca-2516_1.webp",
+      "/hpeciai/cf9b4e8681b92f7cdc6e098cdda7a650/eng_pl_Bra-soft-black-BM-Luca-2516_5.webp"
+    ],
+    "thumbnail": "/hpeciai/22c69bb166d502274e6b7d1c395aba66/eng_ps_Bra-soft-black-BM-Luca-2516_3.webp",
+    "expectedImages": [
+      "https://www.ewa-michalak.pl/hpeciai/bfea636fa7d05cf16b119cf8cadb286b/eng_pl_Bra-soft-black-BM-Luca-2516_3.webp",
+      "https://www.ewa-michalak.pl/hpeciai/44cce8c67ea7408902a65b9d932486ce/eng_pl_Bra-soft-black-BM-Luca-2516_2.webp",
+      "https://www.ewa-michalak.pl/hpeciai/887dfc7a8ff8a242c2c76bb3259bb1e6/eng_pl_Bra-soft-black-BM-Luca-2516_4.webp",
+      "https://www.ewa-michalak.pl/hpeciai/29707b58df1c17dadcfca369977aca84/eng_pl_Bra-soft-black-BM-Luca-2516_1.webp",
+      "https://www.ewa-michalak.pl/hpeciai/cf9b4e8681b92f7cdc6e098cdda7a650/eng_pl_Bra-soft-black-BM-Luca-2516_5.webp"
+    ],
+    "facts": {
+      "name": "Bra soft black BM Luca",
+      "sku": null,
+      "product_id": "mpn:2516",
+      "color": "black",
+      "offers": {
+        "price": "62.29",
+        "currency": "EUR"
+      }
+    }
+  },
+  {
+    "url": "https://www.gaia.com.pl/biustonosz-nancy-art-059-125779",
+    "product": {
+      "@type": "Product",
+      "name": "Biustonosz Nancy (059)",
+      "sku": "BS0059-CZA",
+      "mpn": "BS0059-CZA",
+      "url": "https://www.gaia.com.pl/biustonosz-nancy-art-059-125779",
+      "brand": {
+        "@type": "Brand",
+        "name": "GAIA"
+      },
+      "color": "Czarny",
+      "offers": {
+        "price": "141.9000",
+        "priceCurrency": "PLN"
+      }
+    },
+    "trait": null,
+    "swatch": null,
+    "images": [
+      "https://www.gaia.com.pl/media/catalog/product/cache/6/image/2000x3000/17f82f742ffe127f42dca9de82fb58b1/2/b/2bbc1317cadc651939c2c35dde1e7793_1.jpg",
+      "https://www.gaia.com.pl/media/catalog/product/cache/6/image/2000x3000/17f82f742ffe127f42dca9de82fb58b1/a/4/a426ca1f4349a8bb77859f6a67918a0d_1.jpg"
+    ],
+    "thumbnail": "https://www.gaia.com.pl/media/catalog/product/cache/6/small_image/91x130/17f82f742ffe127f42dca9de82fb58b1/2/b/2bbc1317cadc651939c2c35dde1e7793_1.jpg",
+    "expectedImages": [
+      "https://www.gaia.com.pl/media/catalog/product/cache/6/image/2000x3000/17f82f742ffe127f42dca9de82fb58b1/2/b/2bbc1317cadc651939c2c35dde1e7793_1.jpg",
+      "https://www.gaia.com.pl/media/catalog/product/cache/6/image/2000x3000/17f82f742ffe127f42dca9de82fb58b1/a/4/a426ca1f4349a8bb77859f6a67918a0d_1.jpg"
+    ],
+    "facts": {
+      "name": "Biustonosz Nancy (059)",
+      "sku": "BS0059-CZA",
+      "product_id": null,
+      "color": "Czarny",
+      "offers": {
+        "price": "141.90",
+        "currency": "PLN"
+      }
+    }
+  },
+  {
+    "url": "https://sklep.gorsenia.pl/g028-biustonosz-miekki-na-drutach-elora,3,196990,88162",
+    "product": {
+      "@type": "Product",
+      "name": "G028 biustonosz miękki na drutach ELORA",
+      "sku": "G028",
+      "offers": {
+        "price": "182.00",
+        "priceCurrency": "PLN"
+      }
+    },
+    "trait": null,
+    "swatch": "różowy",
+    "images": [
+      "img/40115/g028-biustonosz-miekki-na-drutach-elora",
+      "img/40116/g028-biustonosz-miekki-na-drutach-elora",
+      "img/40117/g028-biustonosz-miekki-na-drutach-elora",
+      "img/40118/g028-biustonosz-miekki-na-drutach-elora",
+      "img/40119/g028-biustonosz-miekki-na-drutach-elora",
+      "img/40120/g028-biustonosz-miekki-na-drutach-elora"
+    ],
+    "thumbnail": "img/compact/40118/g028-biustonosz-miekki-na-drutach-elora",
+    "expectedImages": [
+      "https://sklep.gorsenia.pl/img/40115/g028-biustonosz-miekki-na-drutach-elora",
+      "https://sklep.gorsenia.pl/img/40116/g028-biustonosz-miekki-na-drutach-elora",
+      "https://sklep.gorsenia.pl/img/40117/g028-biustonosz-miekki-na-drutach-elora",
+      "https://sklep.gorsenia.pl/img/40118/g028-biustonosz-miekki-na-drutach-elora",
+      "https://sklep.gorsenia.pl/img/40119/g028-biustonosz-miekki-na-drutach-elora",
+      "https://sklep.gorsenia.pl/img/40120/g028-biustonosz-miekki-na-drutach-elora"
+    ],
+    "facts": {
+      "name": "G028 biustonosz miękki na drutach ELORA",
+      "sku": "G028",
+      "product_id": "88162",
+      "color": "różowy",
+      "offers": {
+        "price": "182.00",
+        "currency": "PLN"
+      }
+    }
+  }
+]
