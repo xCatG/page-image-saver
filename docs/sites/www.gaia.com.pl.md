@@ -5,7 +5,8 @@ Use the Polish store in PLN. Import the GAIA-filtered listing seeds in
 and sequential next links must all agree with that filter. A final numbered
 pager must mark its active page as the last item. A missing pager leaves
 discovery incomplete. Export the verified discovery before importing it for
-capture. The Nancy probe can also be imported directly as a one-product queue.
+capture. The sleep seed covers nightdresses and requires a lingerie title on
+each retained card. The Nancy probe can be imported directly as a one-product queue.
 
 The saved listing contains multiple brands and supplies the pager and card
 markup. The bra filter URL is shown in it. Other seed URLs apply that filter

@@ -87,3 +87,44 @@ test('GAIA accepts sequential filter-preserving pagination and a positive final 
   assert.throws(() => inspect(listing({next: seed + '?p=3'}), seed, config), /unexpected next/);
   assert.throws(() => inspect(listing({brand: 'BELLA MISTERIA'}), seed, config), /brand filter/);
 });
+
+test('Polish catalog scopes keep lingerie-style sleepwear and exclude other sleepwear', () => {
+  const include = [
+    'Babydoll Mesh', 'Lace Chemise', 'Satin Slip', 'Long Nightgown', 'Lace Nightdress',
+    'Koszula nocna Gaia', 'Koszulka damska nocna Elba', 'Negligée', 'Peignoir lingerie set',
+    'Komplet z peniuarem i halką'
+  ];
+  const exclude = [
+    'Pajamas', 'Pyjama set', 'Piżama damska', 'Short pajama set', 'Shortdoll',
+    'Satin Robe', 'Dressing gown', 'Szlafrok', 'Peniuar Midnight', 'Sleep shirt',
+    'Sleep tee', 'Koszulka Elba', 'Swimwear bikini top', 'Kostium kąpielowy'
+  ];
+  for (const fixture of fixtures) {
+    const config = require('../site_config/' + new URL(fixture.url).hostname + '.json');
+    for (const name of include)
+      assert.equal(classifyTakeoverScope({name}, config).decision, 'include', name);
+    for (const name of exclude)
+      assert.equal(classifyTakeoverScope({name}, config).decision, 'exclude', name);
+    assert.equal(classifyTakeoverScope({name: 'Midnight', category: 'Sleepwear'}, config).decision, 'review');
+  }
+});
+
+test('GAIA discovery allows the nightdress category and keeps its lingerie-style cards', () => {
+  const config = require('../site_config/www.gaia.com.pl.json');
+  const inspect = helpers.siteHooks[config.listing.inspector].inspectListing;
+  const source = 'https://www.gaia.com.pl/na-noc/';
+  const filter = '/filtr/marka-1/gaia-1/';
+  const cards = [
+    {slug: 'koszula-nocna-luna', title: 'Koszula nocna Luna'},
+    {slug: 'pizama-luna', title: 'Piżama Luna'},
+    {slug: 'koszulka-elba', title: 'Koszulka Elba'},
+    {slug: 'midnight', title: 'Midnight'}
+  ];
+  const doc = {querySelector: () => null, querySelectorAll: () => cards.map(card => ({
+    href: 'https://www.gaia.com.pl/' + card.slug, getAttribute: () => card.title,
+    closest: () => ({querySelector: () => ({textContent: 'GAIA'})})
+  }))};
+  const listing = inspect(doc, source + 'koszule-nocne' + filter, config);
+  assert.deepEqual(listing.products, ['https://www.gaia.com.pl/koszula-nocna-luna']);
+  assert.throws(() => inspect(doc, source + 'pizamy-damskie' + filter, config), /GAIA-filtered/);
+});

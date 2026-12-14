@@ -1209,20 +1209,34 @@
   }
 
   function polishCatalogScope(product) {
-    const text = [product?.name, product?.category].join(' ').toLowerCase();
-    if (/(?:kąpielow|plażow|swim|bikini top|bikini bottom|męski|dziecięc|akcesori|przedłuż|płyn do|\baccessories\b)/iu.test(text))
+    const normalize = value => String(value || '').toLowerCase().normalize('NFD')
+      .replace(/\p{M}/gu, '').replace(/ł/g, 'l').replace(/[-_]/g, ' ');
+    const name = normalize(product?.name);
+    const category = normalize(product?.category);
+    const text = name + ' ' + category;
+    if (/(?:kapielow|plazow|swim|bikini top|bikini bottom|meski|dzieciec|akcesori|przedluz|plyn do|\baccessories\b)/.test(text))
       return {decision: 'exclude', reason: 'swim, accessories or other out-of-scope product'};
-    if (/(?:biustonosz|figi|majtki|stringi|brazylian|piżam|koszul[ak] noc|peniuar|\b(?:bras?|briefs?|thongs?|panties|body|bodysuits?|nightwear|sleepwear|pyjamas?|pajamas?|babydolls?)\b)/iu.test(text))
-      return {decision: 'include', reason: 'lingerie or sleepwear product'};
+    if (/\b(?:pid?zam\w*|pajamas?|pyjamas?|short\s*dolls?|szlafrok\w*|robes?|dressing gowns?|sleep shirts?|(?:t |sleep )?tees?|t shirts?)\b/.test(name))
+      return {decision: 'exclude', reason: 'out-of-scope sleepwear'};
+    const peignoir = /\b(?:peniuar\w*|peignoir\w*)\b/.test(name);
+    const peignoirSet = peignoir && /\b(?:sets?|komplet\w*|zestaw\w*)\b/.test(name);
+    const lingerieSleep = /\b(?:babydolls?|chemises?|slips?|nightgowns?|nightdress(?:es)?|negligees?|halka|halki)\b/.test(name) || /\bkoszul\w*\b.*\bnocn\w*\b/.test(name);
+    if (lingerieSleep || peignoirSet)
+      return {decision: 'include', reason: 'lingerie-style sleepwear product'};
+    if (peignoir || /\bkoszulk\w*\b/.test(name))
+      return {decision: 'exclude', reason: 'standalone peignoir or plain sleep shirt'};
+    if (/(?:biustonosz|figi|majtki|stringi|brazylian|\b(?:bras?|briefs?|thongs?|panties|body|bodysuits?)\b)/.test(text))
+      return {decision: 'include', reason: 'lingerie product'};
     return {decision: 'review', reason: 'unclear product category'};
   }
 
   function gaiaListing(doc, pageUrl, config) {
     const page = new URL(pageUrl);
     if (page.origin !== 'https://' + config.domain ||
-        !/^\/(?:biustonosz|majtki|odziez\/body|na-noc\/(?:pizamy-damskie|koszule-nocne))\/filtr\/marka-1\/gaia-1\/$/.test(page.pathname) ||
+        !/^\/(?:biustonosz|majtki|odziez\/body|na-noc\/koszule-nocne)\/filtr\/marka-1\/gaia-1\/$/.test(page.pathname) ||
         (page.search && !/^\?p=[1-9]\d*$/.test(page.search)))
       throw new Error('GAIA discovery requires a supported GAIA-filtered category');
+    const sleepCategory = page.pathname.startsWith('/na-noc/');
     const cards = Array.from(doc.querySelectorAll(config.listing.productLinkSelector), anchor => {
       const card = anchor.closest('.product-list-item');
       const brand = card.querySelector('span.brand')?.textContent.trim();
@@ -1231,9 +1245,10 @@
       if (url.origin !== page.origin || !/^\/[^/]+$/.test(url.pathname) || url.search || url.hash)
         throw new Error('GAIA discovery: invalid product link');
       const card_text = anchor.getAttribute('title') || '';
-      if (polishCatalogScope({name: card_text}).decision === 'exclude')
-        throw new Error('GAIA discovery: out-of-scope card in lingerie category');
       return {url: url.href, card_text};
+    }).filter(card => {
+      const decision = polishCatalogScope({name: card.card_text}).decision;
+      return decision === 'include' || (!sleepCategory && decision === 'review');
     });
     const nextLink = doc.querySelector(config.listing.pagination.nextSelector);
     const next = nextLink ? new URL(nextLink.href) : null;
