@@ -1,0 +1,27 @@
+{
+  "domain": "www.loungerie.com.br",
+  "platform": "vtex-faststore",
+  "locale": "pt-BR",
+  "market": "br",
+  "currency": "BRL",
+  "colorVariantStrategy": "separate-url",
+  "listing": {
+    "enabled": false,
+    "reason": "Import the fixed queue built from the saved product sitemap."
+  },
+  "product": {
+    "pathPattern": "^/[a-z0-9-]+/p$",
+    "renditionResolver": "vtex-br",
+    "dataSelector": "script#__NEXT_DATA__",
+    "allImagesSelector": "script#__NEXT_DATA__",
+    "fieldSources": {
+      "name": "__NEXT_DATA__ isVariantOf.name",
+      "sku": "__NEXT_DATA__ product.sku",
+      "productID": "__NEXT_DATA__ isVariantOf.productGroupID",
+      "color": "__NEXT_DATA__ Nome da Cor - Hover or current similar",
+      "price": "__NEXT_DATA__ product.offers.offers[0].price",
+      "priceCurrency": "__NEXT_DATA__ product.offers.priceCurrency"
+    },
+    "lazyLoad": false
+  }
+}

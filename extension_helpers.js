@@ -1263,7 +1263,179 @@
       end: {type: 'explicit', present: matchesPage && !!last && !next}};
   }
 
+  function vtexBrScope(product) {
+    const normalize = value => String(value || '').normalize('NFD').replace(/\p{M}/gu, '')
+      .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const name = normalize(product?.name);
+    const category = normalize(product?.category);
+    const text = `${name} ${category}`;
+    const result = (decision, category) => ({decision, category, reason: `VTEX BR product evidence: ${category}`});
+
+    // "Calcinha biquíni" is also a common underwear cut.
+    const swim = text.replace(/\bcalcinhas? (?:fio )?biquinis?\b/g, '');
+    const beachBottom = /\bcalcinhas? biquinis?\b/.test(text) &&
+      /\b([0-9]?hr[a-z]*\d+|lacinho estampa)\b/.test(text);
+    if (beachBottom || /\b(biquinis?|maios?|sungas?|sungao|praia|triquini|swimwear|swimsuits?|top cortininha.*calcinha lacinho)\b/.test(swim))
+      return result('exclude', 'swim');
+    if (/\b(resort|[0-9]?hr[a-z]*\d+|said[as]+ de praia)\b/.test(text))
+      return result('exclude', 'resort');
+    if (/\b(cuecas?|masculin[oa]s?|infanti[ls]|meninos?|meninas?)\b/.test(text))
+      return result('exclude', 'men or children');
+    if (/\b(camisolas?|pijamas?|robes?|short ?dolls?|baby ?dolls?|sleepwear|roupao|de dormir)\b/.test(text))
+      return result('exclude', 'sleepwear');
+    if (/\b(acessorios?|extensor|alcas? conectoras?|cinta liga|ligas?|meias?(?! taca)|pantufas?|protetor|body tape|fashion tape|body chain|presilhas?|piranha.*hair|fita|realcador.*adesivo|bojos? (?:avulsos?|pad))\b/.test(text))
+      return result('exclude', 'accessories');
+    if (/\b(shapewear|modelador(?:a|as|es)?|segunda pele)\b/.test(text))
+      return result('include', 'shapewear');
+    if (/\b(fitness|legging|esportivo|[0-9]?hf[a-z]*\d+)\b/.test(text))
+      return result('exclude', 'activewear');
+    if (/\b(sacolas?|bolsas?|necessaire|garrafas?|viseiras?|bones?|sandalias?|mascaras?|livros?|berloques?|malas?|copos?|cintos?|vibrador(?:es)?|esmaltes?|velas?|locao|calda|oleo|sugador|lubrificante|home spray)\b/.test(text))
+      return result('exclude', 'other merchandise');
+    if (/^conjunto\b/.test(name) && /\bsutias?\b/.test(name))
+      return result('include', 'lingerie sets');
+    if (/^conjunto\b/.test(name))
+      return result('review', 'unclear');
+    if (/\b(calcinhas?|anagua)\b/.test(text))
+      return result('include', 'briefs and slips');
+    if (/\bsutias?\b/.test(text) || /^top\b.*\b(bojo|renda|microfibra)\b/.test(name))
+      return result('include', 'bras and bralettes');
+    if (/^(bodys?|corpetes?|corsets?)\b/.test(name))
+      return result('include', 'bodies and corsets');
+    if (/^(?:mini )?(calca|shorts?|bermuda|camiseta|t shirt|jaqueta|blusa|vestido|camisa|saia|macaquinho|cardigan|casaco|macacao|kimono)\b/.test(name))
+      return result('exclude', 'clothing');
+    return result('review', 'unclear');
+  }
+
+  function vtexBrPassiveCaptchaBadge(frame) {
+    if (frame.tagName !== 'IFRAME' || !frame.closest('.grecaptcha-badge .grecaptcha-logo') ||
+        frame.getAttribute('role') !== 'presentation') return false;
+    let url;
+    try { url = new URL(frame.getAttribute('src')); } catch (_) { return false; }
+    return url.origin === 'https://www.google.com' && !url.username && !url.password &&
+      url.pathname === '/recaptcha/enterprise/anchor';
+  }
+
+  function vtexBrReadProduct(document, pageUrl, config, jsonld, includeImages = false) {
+    const hope = config.domain === 'www.hopeoficial.com.br';
+    const fail = reason => { throw productEvidenceError(`VTEX BR product: ${reason}`); };
+    const url = new URL(pageUrl);
+    const slug = url.pathname.match(/^\/([a-z0-9-]+)\/p$/i)?.[1];
+    const canonical = document.querySelector('link[rel="canonical"]')?.href;
+    const sameProduct = raw => {
+      if (typeof raw !== 'string' || !raw) return false;
+      try { return new URL(raw, url).href === url.origin + url.pathname; } catch (_) { return false; }
+    };
+    if (!slug || url.origin !== `https://${config.domain}` || url.username || url.password ||
+        (document.documentElement.lang || '').toLowerCase() !== 'pt-br' || !sameProduct(canonical))
+      fail('missing matching Brazilian canonical PDP');
+    const assetOrigin = `https://${hope ? 'hopelingerie' : 'loungerieqa'}.vtexassets.com`;
+    const asset = (raw, original) => {
+      let image;
+      try { image = new URL(raw); } catch (_) { fail('invalid gallery URL'); }
+      const match = image.pathname.match(original
+        ? /^\/arquivos\/ids\/(\d+)\/[^/]+\.(?:jpe?g|png|webp|avif)$/i
+        : /^\/arquivos\/ids\/(\d+)-(\d+)-auto$/i);
+      if (image.origin !== assetOrigin || image.username || image.password || image.hash || !match)
+        fail('invalid gallery asset');
+      return {id: match[1], width: Number(match[2] || 0), url: image.href};
+    };
+    const text = value => typeof value === 'string' ? value.trim() : '';
+    const colorFrom = (...choices) => choices.map(text).find(Boolean) || null;
+    const json = script => {
+      try { return JSON.parse(script?.textContent); } catch (_) { fail('missing or invalid product data'); }
+    };
+    const ld = jsonld.find(row => row?.['@type'] === 'Product' && sameProduct(row['@id']));
+    let facts, category, images = [];
+    if (hope) {
+      const state = json(document.querySelector(config.product.dataSelector)?.content.querySelector('script'));
+      const product = state?.[`Product:${slug}`];
+      const sku = text(ld?.sku);
+      if (!product?.productId || product.linkText !== slug || !/^\d+$/.test(sku))
+        fail('HOPE product or default SKU differs from PDP');
+      const colorProperties = (product.properties || []).map(ref => state[ref.id]);
+      const color = colorFrom(...['Cor em Atributo de Produto', 'Cor'].map(name =>
+        colorProperties.find(property => property?.name === name)?.values?.json?.[0]));
+      const offers = ld.offers;
+      const amount = offers?.offers?.find(offer => offer.sku === sku)?.price ?? offers?.price;
+      facts = {name: text(product.productName), sku, product_id: String(product.productId), color,
+        offers: {price: amount, currency: offers?.priceCurrency}};
+      category = product.categories?.json?.join(' / ') || text(ld.category);
+      if (includeImages) {
+        const item = (product.items || []).map(ref => state[ref.id])
+          .find(row => row && /^\d+$/.test(row.itemId) && Number(row.itemId) === Number(sku));
+        const originals = item?.images?.map(ref => asset(state[ref.id]?.imageUrl, true)) || [];
+        if (!originals.length) fail('HOPE default SKU gallery is missing');
+        const renditions = new Map();
+        for (const node of document.querySelectorAll(config.product.allImagesSelector)) {
+          const paths = (node.getAttribute('srcset') || '').split(',').map(entry => entry.trim().split(/\s+/)[0]);
+          for (const raw of [...paths, node.getAttribute('src')].filter(Boolean)) {
+            // The data-bound originals below also cover original-form or absent srcset.
+            if (!/\/ids\/\d+-\d+-auto(?:\?|$)/.test(raw)) continue;
+            const candidate = asset(raw, false);
+            const previous = renditions.get(candidate.id);
+            if (!previous || candidate.width > previous.width) renditions.set(candidate.id, candidate);
+          }
+        }
+        images = originals.map(original => renditions.get(original.id) || original);
+      }
+    } else {
+      const next = json(document.querySelector(config.product.dataSelector));
+      const product = next?.props?.pageProps?.data?.product;
+      const group = product?.isVariantOf;
+      const sku = text(product?.sku);
+      if (!sameProduct(product?.seo?.canonical) || !group?.productGroupID || !sku ||
+          String(product.id) !== sku || (ld && text(ld.sku) !== sku))
+        fail('Loungerie product or default SKU differs from PDP');
+      const specifications = (product.specificationGroups || []).flatMap(group => group.specifications || []);
+      const color = colorFrom(specifications.find(spec => spec.name === 'Nome da Cor - Hover')?.values?.[0],
+        product.similars?.find(row => row.linkText === slug)?.nome);
+      const price = product.offers?.offers?.[0]?.price;
+      facts = {name: text(group.name), sku, product_id: String(group.productGroupID), color,
+        offers: {price, currency: product.offers?.priceCurrency}};
+      category = (product.breadcrumbList?.itemListElement || []).slice(0, -1).map(row => row.name).join(' / ');
+      if (includeImages) {
+        const reference = text(product.productReference).match(/^(\d{2})\.(\d{2})\.(\d{4})_(\d+)$/);
+        const colorCode = reference && reference.slice(1, 4).join('') + '_' + reference[4];
+        images = (product.image || []).map(row => {
+          const image = asset(row.url, true);
+          const imageCode = new URL(image.url).pathname.split('/').pop().match(/^(\d{8}_\d+)_\d+[-.]/)?.[1];
+          if (colorCode && imageCode && colorCode !== imageCode) fail('Loungerie gallery belongs to a different style or color');
+          return image;
+        });
+      }
+    }
+    const price = facts.offers.price;
+    if (!facts.name || facts.offers.currency !== 'BRL' || !['number', 'string'].includes(typeof price) ||
+        !/^\d+(?:\.\d+)?$/.test(String(price)) || !Number.isFinite(Number(price)))
+      fail('missing product name or BRL price');
+    facts.offers.price = String(price);
+    if (includeImages && !images.length) fail('primary gallery missing');
+    const unique = new Map();
+    for (const image of images) {
+      if (!unique.has(image.id)) unique.set(image.id, image.url);
+    }
+    return {facts, category, images: [...unique.values()]};
+  }
+
+  function vtexBrProductEvidence(document, pageUrl, config, readJsonLd) {
+    const jsonld = readJsonLd();
+    const {facts, category} = vtexBrReadProduct(document, pageUrl, config, jsonld);
+    const microdata = {name: facts.name, sku: facts.sku, productID: facts.product_id, color: facts.color,
+      offers: {price: facts.offers.price, priceCurrency: facts.offers.currency}, category,
+      field_sources: config.product.fieldSources};
+    return {...captureProductEvidence(jsonld, microdata), facts, fact_source: 'microdata'};
+  }
+
   const siteHooks = {
+    'vtex-br': {
+      productEvidence: vtexBrProductEvidence, scope: vtexBrScope,
+      documentGallery(document, config, pageUrl, readJsonLd) {
+        return vtexBrReadProduct(document, pageUrl, config, readJsonLd(), true).images;
+      },
+      nonChallengeWidget(node, config) {
+        return config.domain === 'www.hopeoficial.com.br' && vtexBrPassiveCaptchaBadge(node);
+      }
+    },
     'wacoal-jp': {
       productEvidence: wacoalJpEvidence, gallery: wacoalJpGallery,
       listingUrl: wacoalJpUrl, next: wacoalJpNext, scope: wacoalJpScope,
@@ -1520,7 +1692,7 @@
     productEvidenceError, shirohatoProduct, shirohatoGallery, shirohatoListingUrl,
     liseCharmelGallery,
     liseCharmelListingProducts,
-    vandeveldeProduct,
+    vandeveldeProduct, vtexBrScope, vtexBrPassiveCaptchaBadge,
     bravissimoProduct, listingResultTotal, bareNecessitiesProduct, bareNecessitiesGallery,
     comparableUrl, sameDocumentUrl,
     victoriasSecretImage, victoriasSecretSameProductChoice, victoriasSecretUnavailableChoice,

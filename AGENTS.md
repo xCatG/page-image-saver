@@ -34,3 +34,11 @@ The technical boundaries are fixed and are the only ones:
 - Keep it lean. Prefer the small version over new infrastructure, and don't fix review findings
   outside the task's scope. Note them for a follow-up instead.
 - Don't push or open PRs unless asked. Commit on a feature branch in a worktree.
+
+## Brazilian VTEX queues
+
+HOPE and Loungerie use fixed, colour-specific `/<slug>/p` queues built with
+`node scripts/build-vtex-br-queue.js` from saved product sitemaps. See the
+[HOPE](docs/sites/www.hopeoficial.com.br.md) and [Loungerie](docs/sites/www.loungerie.com.br.md)
+recipes. Use `python tests/vtex_br_browser.py -v` with Playwright Chromium for
+the offline saved-page checks.
