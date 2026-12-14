@@ -2788,8 +2788,10 @@ async function captureCurrentProduct({manual, scopeOverride = null, binding = nu
   };
   const url = binding?.expectedUrl || captureCanonicalUrl();
   const previous = previousCaptureStates.get(url);
+  const transform = config?.product?.highResTransform;
   const state = await globalThis.PageImageSaverHelpers.waitForCaptureState(readState, previous,
-    {timeoutMs: 8000, pollMs: 200, allowSameColorGalleryChange: manual && allowSameColorGalleryChange});
+    {timeoutMs: 8000, pollMs: 200, colorPolicy: policy, imageTransform: transform,
+      allowSameColorGalleryChange: manual && allowSameColorGalleryChange});
   const evidence = capturePageProductEvidence(config);
   const product = evidence.facts;
   globalThis.PageImageSaverHelpers.siteHooks?.[config?.product?.renditionResolver]?.captureEvidence(
@@ -2800,7 +2802,6 @@ async function captureCurrentProduct({manual, scopeOverride = null, binding = nu
   const customReason = manual ? document.getElementById('capture-scope-reason').value.trim() : '';
   const scope = {decision, reason: scopeOverride?.reason || customReason ||
     (manual ? `user-selected ${decision}` : 'automatic page-load capture; scope unclassified')};
-  const transform = config?.product?.highResTransform;
   const images = state.gallery.map(url => globalThis.PageImageSaverHelpers.captureImageUrls(url, transform));
   const payload = {identity, captured_at: new Date().toISOString(), scope, product,
     html: capturePageHtml(), jsonld: evidence, images};
@@ -2812,6 +2813,7 @@ async function captureCurrentProduct({manual, scopeOverride = null, binding = nu
       else resolve(response);
     }));
   previousCaptureStates.set(url, state);
+  if (manual && state.colorUnresolved) return {...result, colorUnresolved: true};
   return binding ? {...result, identity} : result;
 }
 

@@ -242,6 +242,72 @@ test('automatic product capture forwards its acquisition authority marker', asyn
   assert.equal(sent[0].payload.jsonld.facts.color, null);
 });
 
+test('manual, page-load and takeover capture use the unresolved identity with no color evidence', async () => {
+  const helpers = require('../extension_helpers.js');
+  const productUrl = 'https://shop.example.test/bra';
+  const imageUrl = 'https://shop.example.test/bra.png';
+  const expected = require('node:crypto').createHash('sha256').update(imageUrl).digest('hex').slice(0, 12);
+  const sent = [];
+  const controls = {'capture-image-mode': {value: 'selected'}, 'capture-color-policy': {value: 'color'},
+    'capture-scope': {value: 'review'}, 'capture-scope-reason': {value: ''}, 'capture-color': {value: ''}};
+  let callback, listener, autoDone;
+  const sandbox = {
+    window: {location: new URL(productUrl)}, console,
+    document: {getElementById: id => controls[id], querySelector: () => null},
+    setTimeout(fn) { callback = fn; },
+    chrome: {
+      storage: {local: {get(_defaults, cb) { autoDone = cb({captureAutoDomains: {'shop.example.test': true}}); }}},
+      runtime: {onMessage: {addListener(fn) { listener = fn; }}, sendMessage(message, cb) {
+        sent.push(message);
+        cb({success: true, storage: 'receiver', status: 'published'});
+      }}
+    },
+    loadCaptureSiteConfig: async () => ({product: {allImagesSelector: '.gallery img'}}),
+    assertTakeoverBinding() {}, captureCanonicalUrl: () => productUrl,
+    capturePageProduct: () => ({name: 'Bra', color: null}),
+    capturePageProductEvidence: () => ({facts: {name: 'Bra', color: null}}),
+    capturePageHtml: () => '<p>Bra</p>', captureGallery: () => [imageUrl],
+    previousCaptureStates: new Map(), captureProductSeen: () => true, showAutoCaptureToast() {},
+    takeoverRequest: async () => ({allowed: true}),
+    PageImageSaverHelpers: {...helpers, waitForCaptureState(read, previous, options) {
+      let now = 0;
+      return helpers.waitForCaptureState(read, previous, {...options, timeoutMs: 500,
+        now: () => now, delay: async ms => { now += ms; }});
+    }}
+  };
+  vm.createContext(sandbox);
+  const colorStart = source.indexOf('function captureSwatchColor()');
+  vm.runInContext(source.slice(colorStart, source.indexOf('function captureCanonicalUrl(', colorStart)), sandbox);
+  const captureStart = source.indexOf('async function captureCurrentProduct(');
+  vm.runInContext(source.slice(captureStart, source.indexOf('function takeoverRequest(', captureStart)), sandbox);
+  vm.runInContext(callbackSource, sandbox);
+  const listenerStart = source.indexOf('chrome.runtime.onMessage.addListener(', end);
+  vm.runInContext(source.slice(listenerStart, source.indexOf('// Log that the content script has loaded', listenerStart)),
+    sandbox);
+
+  const manual = await sandbox.captureCurrentProduct({manual: true});
+  assert.equal(helpers.captureResultMessage(manual), 'Product saved; color unresolved, the import will fill it in.');
+  await callback();
+  await autoDone;
+  const binding = {expectedUrl: productUrl};
+  const takeover = await new Promise(resolve => listener({action: 'takeoverCapture', binding}, {}, resolve));
+  assert.equal(takeover.success, true);
+  assert.equal(takeover.result.identity.selected_color, 'unresolved:' + expected);
+  assert.equal(sent.length, 3);
+  assert.equal(sent[1].autoPageLoad, true);
+  assert.equal(sent[2].runBinding, binding);
+  for (const {payload} of sent) {
+    assert.equal(payload.identity.selected_color, 'unresolved:' + expected);
+    assert.equal(payload.product.color, null);
+  }
+
+  sandbox.previousCaptureStates.clear();
+  controls['capture-color'].value = ' Navy ';
+  const typed = await sandbox.captureCurrentProduct({manual: true});
+  assert.equal(sent.at(-1).payload.identity.selected_color, 'Navy');
+  assert.match(helpers.captureResultMessage(typed), /Product saved to the local receiver/);
+});
+
 async function integratedAuto(stage) {
   const backgroundSource = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8');
   const listeners = [];
