@@ -300,20 +300,26 @@
     let last = null;
     while (now() - start <= timeout) {
       const state = readState();
-      const valid = state && typeof state.color === 'string' && state.color.trim()
-        && Array.isArray(state.gallery) && state.gallery.length > 0 && state.colorConflict !== true;
-      const colorChanged = previous && state && state.color !== previous.color;
-      const galleryChanged = previous && state && JSON.stringify(state.gallery) !== JSON.stringify(previous.gallery);
-      const coherent = !previous || (colorChanged && galleryChanged) ||
-        (!colorChanged && (!galleryChanged || options.allowSameColorGalleryChange === true));
-      if (valid && coherent) {
-        if (last && last.color === state.color && JSON.stringify(last.gallery) === JSON.stringify(state.gallery)) {
-          return state;
+      const hasColor = typeof state?.color === 'string' && !!state.color.trim();
+      const unresolved = options.colorPolicy === 'color' && !hasColor;
+      const valid = (hasColor || unresolved) && Array.isArray(state?.gallery) &&
+        state.gallery.length > 0 && state.colorConflict !== true;
+      const gallery = valid ? JSON.stringify(state.gallery) : null;
+      const color = unresolved ? null : state?.color;
+      if (valid && last && last.color === color && last.gallery === gallery) {
+        let selectedColor = color;
+        if (unresolved) {
+          const fetchedUrls = state.gallery.map(url => captureImageUrls(url, options.imageTransform).fetched_url);
+          const digest = await captureSha256(new TextEncoder().encode(fetchedUrls.sort().join('\n')));
+          selectedColor = `unresolved:${digest.slice(0, 12)}`;
         }
-        last = state;
-      } else {
-        last = null;
+        const colorChanged = previous && selectedColor !== previous.color;
+        const galleryChanged = previous && gallery !== JSON.stringify(previous.gallery);
+        const coherent = !previous || (colorChanged && galleryChanged) ||
+          (!colorChanged && (!galleryChanged || options.allowSameColorGalleryChange === true));
+        if (coherent) return unresolved ? {...state, color: selectedColor, colorUnresolved: true} : state;
       }
+      last = valid ? {color, gallery} : null;
       await delay(poll);
     }
     throw new Error('color/gallery transition timeout');
@@ -368,7 +374,7 @@
     return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
   }
 
-  function captureImageExtension(bytes, contentType) {
+  function captureImageExtension(bytes, contentType, fetchedUrl) {
     const starts = signature => signature.every((byte, index) => bytes[index] === byte);
     if (bytes.length >= 8 && starts([137, 80, 78, 71, 13, 10, 26, 10])) return 'png';
     if (bytes.length >= 3 && starts([255, 216, 255])) return 'jpg';
@@ -383,7 +389,7 @@
     const byType = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg',
       'image/webp': 'webp', 'image/gif': 'gif', 'image/avif': 'avif'};
     if (byType[type]) return byType[type];
-    throw new Error('unsupported fetched image format');
+    throw new Error(`unsupported fetched image format: ${fetchedUrl.slice(0, 200)} (content type: ${contentType || 'unknown'})`);
   }
 
   async function exportProductCapture(payload, io) {
@@ -407,11 +413,12 @@
       const bytes = fetched.bytes instanceof Uint8Array ? fetched.bytes : new Uint8Array(fetched.bytes);
       if (!bytes.byteLength || bytes.byteLength > 100 * 1024 * 1024) throw new Error('invalid image byte count');
       const digest = await captureSha256(bytes);
-      const extension = captureImageExtension(bytes, fetched.contentType);
+      const fetchedUrl = fetched.fetched_url || requested.fetched_url;
+      const extension = captureImageExtension(bytes, fetched.contentType, fetchedUrl);
       const path = `images/${index}.${extension}`;
       await io.saveBytes(`${base}/${path}`, bytes);
       images.push({path, sha256: digest, bytes: bytes.byteLength,
-        original_url: requested.original_url, fetched_url: fetched.fetched_url || requested.fetched_url});
+        original_url: requested.original_url, fetched_url: fetchedUrl});
     }
     if (!images.length) throw new Error('no selected product images');
     const completion = buildCaptureCompletion({identity: payload.identity, captured_at: payload.captured_at,
@@ -612,6 +619,7 @@
   }
 
   function captureResultMessage(result) {
+    if (result.colorUnresolved) return 'Product saved; color unresolved, the import will fill it in.';
     if (result.storage === 'receiver' && result.status === 'already') {
       return 'Product already captured and verified on the local receiver.';
     }

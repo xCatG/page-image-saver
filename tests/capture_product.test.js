@@ -168,6 +168,59 @@ test('manual same-color opt-in cannot override a selected-swatch color contradic
       allowSameColorGalleryChange: true}), /timeout/);
 });
 
+function waitForTestCapture(readState, previous, options = {}) {
+  let now = 0;
+  return helpers.waitForCaptureState(readState, previous, {
+    colorPolicy: 'color', timeoutMs: 5, pollMs: 1,
+    now: () => now, delay: async ms => { now += ms; }, ...options
+  });
+}
+
+test('missing color gets a stable token from sorted fetched URLs and changes with the gallery', async () => {
+  const imageTransform = {type: 'query-param', name: 'width', value: '2048'};
+  const gallery = ['https://cdn.example.test/b.jpg?width=800', 'https://cdn.example.test/a.jpg'];
+  let polls = 0;
+  const first = await waitForTestCapture(() => {
+    polls++;
+    return {color: null, gallery};
+  }, null, {imageTransform});
+  const expected = crypto.createHash('sha256')
+    .update('https://cdn.example.test/a.jpg?width=2048\nhttps://cdn.example.test/b.jpg?width=2048')
+    .digest('hex').slice(0, 12);
+  assert.equal(polls, 2);
+  assert.equal(first.color, 'unresolved:' + expected);
+  assert.equal(first.colorUnresolved, true);
+  assert.deepEqual(first.gallery, gallery);
+  const reordered = await waitForTestCapture(
+    () => ({color: null, gallery: [...gallery].reverse()}), null, {imageTransform});
+  assert.equal(reordered.color, first.color);
+  const next = await waitForTestCapture(
+    () => ({color: null, gallery: ['https://cdn.example.test/c.jpg']}), first, {imageTransform});
+  assert.match(next.color, /^unresolved:[a-f0-9]{12}$/);
+  assert.notEqual(next.color, first.color);
+});
+
+test('unresolved fallback requires a stable and nonconflicting gallery under the color policy', async () => {
+  let poll = 0;
+  await assert.rejects(() => waitForTestCapture(
+    () => ({color: null, gallery: ['https://cdn.example.test/' + poll++]})), /color\/gallery transition timeout/);
+  const gallery = ['https://cdn.example.test/a.jpg'];
+  await assert.rejects(() => waitForTestCapture(
+    () => ({color: null, gallery, colorConflict: true})), /color\/gallery transition timeout/);
+  await assert.rejects(() => waitForTestCapture(
+    () => ({color: null, gallery}), null, {colorPolicy: 'url'}), /color\/gallery transition timeout/);
+});
+
+test('a color appearing as the gallery stabilizes wins over the unresolved fallback', async () => {
+  let poll = 0;
+  const gallery = ['https://cdn.example.test/a.jpg'];
+  const result = await waitForTestCapture(() => ({color: poll++ === 0 ? null : 'Blue', gallery}));
+  assert.deepEqual(result, {color: 'Blue', gallery});
+  const previous = await waitForTestCapture(() => ({color: null, gallery}));
+  await assert.rejects(() => waitForTestCapture(
+    () => ({color: 'Blue', gallery}), previous), /color\/gallery transition timeout/);
+});
+
 test('auto capture waits for a delayed gallery on a recognized product', async () => {
   let now = 0;
   const ready = await helpers.waitForAutoCaptureReady(
@@ -341,6 +394,13 @@ test('misleading PNG URL and MIME cannot rename WebP bytes as PNG', async () => 
     'https://cdn.example.test/bra.png', bytes, 'image/png');
   assert.equal(record.evidence.images[0].path, 'images/0.webp');
   assert.equal(saved[2].filename.endsWith('/' + record.evidence.images[0].path), true);
+});
+
+test('unsupported image error includes the bounded fetched URL and content type', async () => {
+  const url = 'https://cdn.example.test/logo.svg?' + 'x'.repeat(200);
+  await assert.rejects(() => exportImageFixture(url, new TextEncoder().encode('<svg/>'), 'image/svg+xml'), {
+    message: `unsupported fetched image format: ${url.slice(0, 200)} (content type: image/svg+xml)`
+  });
 });
 
 test('failed image fetch leaves an uncompleted export', async () => {
