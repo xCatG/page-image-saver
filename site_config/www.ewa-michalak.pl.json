@@ -23,5 +23,8 @@
     "galleryAttribute": "href",
     "renditionResolver": "polish-catalog",
     "lazyLoad": false
+  },
+  "takeover": {
+    "skipExcluded": true
   }
 }

@@ -1115,6 +1115,7 @@
     return [...views.values()].map(view => view.url);
   }
 
+  const nonLingerieGown = /\b(?:dressing|evening|wedding|ball|bridal) gowns?\b/i;
   const garterBelt = /\b(?:garter belts?|suspenders?|cintas? liga|pasy? do ponczoch|pasy? podwiazkow[ey])\b/i;
   function isHosiery(text) {
     return /\b(?:hosiery|pantyhose|tights|stockings?|hold ups?|socks?|skarpety|rajstop\w*|ponczoch\w*)\b/i
@@ -1128,7 +1129,8 @@
     const peignoirSet = /\bpeignoirs?\b/i.test(text) && /\bsets?\b/i.test(text);
     const nightshirt = /\bkoszul(?:k[ai]|a|e) nocn[ae]\b/i.test(text);
     if (/\b(swim\w*|bikinis?|tankinis?|beach\w*|kaftans?|sarongs?|leggings)\b/i.test(text) ||
-        /\b(p[ya]jamas?|pijamas?|pizamas?|short ?dolls?|dressing gowns?|(?:sleep|night) ?(?:shirts?|t ?shirts?|tees?))\b/i.test(text) ||
+        nonLingerieGown.test(text) ||
+        /\b(p[ya]jamas?|pijamas?|pizamas?|short ?dolls?|(?:sleep|night) ?(?:shirts?|t ?shirts?|tees?))\b/i.test(text) ||
         (!peignoirSet && /\b(robes?|roup(?:aos?|oes))\b/i.test(text)) ||
         (!nightshirt && /\bkoszulk[ai]\b/i.test(text)))
       return {decision: 'exclude', reason: 'Product category or title is outside lingerie scope'};
@@ -1225,15 +1227,16 @@
 
   function polishCatalogScope(product) {
     const normalize = value => String(value || '').toLowerCase().normalize('NFD')
-      .replace(/\p{M}/gu, '').replace(/ł/g, 'l').replace(/[-_]/g, ' ');
+      .replace(/\p{M}/gu, '').replace(/ł/g, 'l').replace(/[-_‐–—]/g, ' ');
     const name = normalize(product?.name);
     const category = normalize(product?.category);
     const text = name + ' ' + category;
-    if (/(?:kapielow|plazow|swim|\bbikinis?\b|meski|dzieciec|przedluz|plyn do)/.test(text))
+    if (/(?:kapielow|plazow|swim|\bbikini (?:tops?|bottoms?)\b|meski|dzieciec|przedluz|plyn do)/.test(text))
       return {decision: 'exclude', reason: 'swim or other out-of-scope product'};
     if (isHosiery(name))
       return {decision: 'exclude', reason: 'hosiery is outside lingerie scope'};
-    if (/\b(?:pid?zam\w*|pajamas?|pyjamas?|short\s*dolls?|szlafrok\w*|robes?|dressing gowns?|sleep shirts?|(?:t |sleep )?tees?|t shirts?)\b/.test(name))
+    if (nonLingerieGown.test(text) ||
+        /\b(?:pid?zam\w*|pajamas?|pyjamas?|short\s*dolls?|szlafrok\w*|robes?|sleep shirts?|(?:t |sleep )?tees?|t shirts?)\b/.test(name))
       return {decision: 'exclude', reason: 'out-of-scope sleepwear'};
     if (garterBelt.test(name) || (garterBelt.test(category) && !isHosiery(category)))
       return {decision: 'include', reason: 'garter or suspender belt'};
@@ -1252,6 +1255,29 @@
     return {decision: 'review', reason: 'unclear product category'};
   }
 
+  function ewaSwimCategoryLink(anchor, origin) {
+    const url = new URL(anchor.href);
+    return url.origin === origin && /^\/eng_m_SWIMWEAR(?:_|-)/i.test(url.pathname);
+  }
+
+  function ewaListingCategories(doc, categoryId) {
+    const categories = new Map();
+    for (const script of doc.scripts) {
+      const match = script.textContent.trim().match(/^gtag\(\s*["']event["'],\s*["']view_item_list["'],\s*(\{.*\})\s*\);?$/s);
+      if (!match) continue;
+      let listing;
+      try { listing = JSON.parse(match[1]); } catch (_) { continue; }
+      if (String(listing?.item_list_id) !== categoryId || !Array.isArray(listing.items)) continue;
+      for (const item of listing.items) {
+        const id = String(item?.item_id);
+        if (!/^\d+$/.test(id)) continue;
+        const category = [item.item_category, item.item_category2].filter(value => typeof value === 'string').join(' ');
+        categories.set(id, [categories.get(id), category].filter(Boolean).join(' / '));
+      }
+    }
+    return categories;
+  }
+
   function ewaListing(doc, pageUrl, config) {
     const page = new URL(pageUrl);
     const id = page.pathname.match(/^\/eng_m_(?:BRAS_ALL-(189)|BRIEFS_All-Briefs-(203)|ACCESSORIES_SHAPEWEAR(?:-(172)|_BABYDOLLS-(161)))\.html$/)
@@ -1263,6 +1289,7 @@
     const offset = Number(page.searchParams.get('counter') || 0);
     const grid = doc.querySelector('#search[data-node_id]');
     if (grid?.getAttribute('data-node_id') !== id) fail('category grid does not match URL');
+    const categories = ewaListingCategories(doc, id);
     const cards = Array.from(doc.querySelectorAll(config.listing.productLinkSelector), anchor => {
       const card = anchor.closest('.product[data-product_id][data-product_page]');
       const url = new URL(anchor.href);
@@ -1272,7 +1299,9 @@
           product[1] !== card?.getAttribute('data-product_id') ||
           card.getAttribute('data-product_page') !== String(offset) || !card_text)
         fail('product card does not match the current page');
-      return {url: url.href, card_text};
+      const hasSwimLink = Array.from(card.querySelectorAll('a[href]'))
+        .some(link => ewaSwimCategoryLink(link, page.origin));
+      return {url: url.href, card_text, category: hasSwimLink ? 'Swimwear' : categories.get(product[1])};
     });
     if (!cards.length || new Set(cards.map(card => card.url)).size !== cards.length)
       fail('missing or duplicate product cards');
@@ -1304,11 +1333,11 @@
         next.pathname !== page.pathname || next.search !== '?counter=' + (offset + 1) || next.hash))
       fail('unexpected next page');
 
-    const selected = cards.filter(({card_text}) => {
+    const selected = cards.filter(({card_text, category}) => {
       const name = card_text.normalize('NFD').replace(/\p{M}/gu, '').replace(/[-‐–—]/g, ' ');
-      return polishCatalogScope({name}).decision === 'include' &&
+      return polishCatalogScope({name, category}).decision === 'include' &&
         (id !== '172' || lingerieShapewear.test(name));
-    });
+    }).map(({url, card_text}) => ({url, card_text}));
     return {cards: selected, products: selected.map(card => card.url), next: next?.href || null,
       end: {type: 'page-count', current: offset + 1, total: totalPages},
       filteredEmpty: selected.length === 0, visibleCount: cards.length, displayedTotal};
@@ -1367,12 +1396,12 @@
       return result('exclude', 'men or children');
     const lingerieSleep = /\b(camisolas?|baby ?dolls?|chemises?|slips?|(?:night ?)?gowns?|night ?dress(?:es)?|negligees?|peignoirs?)\b/;
     const casualSleep = /\b(pijamas?|pajamas?|pyjamas?|short ?dolls?|night ?shirts?|sleep (?:shirts?|tees?|t shirts?)|(?:camisas?|camisetas?|camisetes?|kits?) de dormir)\b/;
-    const robe = /\b(robes?|roupao|roupoes|dressing gowns?)\b/;
+    const robe = /\b(robes?|roupao|roupoes)\b/;
     // A leading garment name takes precedence over a collection name in the slug.
     // A camisola and robe sold as one set is a peignoir-style set.
     const namedLingerieSleep = name.match(lingerieSleep);
     const gown = /\bgowns?\b/;
-    if ((casualSleep.test(name) && namedLingerieSleep?.index !== 0) ||
+    if (nonLingerieGown.test(text) || (casualSleep.test(name) && namedLingerieSleep?.index !== 0) ||
         (robe.test(name) && (!namedLingerieSleep || gown.test(namedLingerieSleep[0]))))
       return result('exclude', 'sleepwear');
     if (isHosiery(name) || /\bmeias?(?! taca)\b/.test(name))
@@ -1560,7 +1589,16 @@
     'ewa-listing': {inspectListing: ewaListing},
     'polish-catalog': {
       productEvidence: polishCatalogProduct, documentGallery: polishCatalogGallery,
-      scope: polishCatalogScope, inspectListing: gaiaListing
+      scope: polishCatalogScope, inspectListing: gaiaListing,
+      scopeCategory(document, config) {
+        if (config.platform !== 'idosell') return '';
+        const origin = 'https://' + config.domain;
+        const trail = Array.from(document.querySelectorAll('#breadcrumbs ol > li.category > a.category[href]'));
+        if (trail.some(link => ewaSwimCategoryLink(link, origin) ||
+            /swimwear|kapielow/i.test(link.textContent.normalize('NFD').replace(/\p{M}/gu, ''))))
+          return 'Swimwear';
+        return trail.at(-1)?.textContent.trim() || '';
+      }
     }
   };
 

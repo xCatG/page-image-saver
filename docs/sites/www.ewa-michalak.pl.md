@@ -8,8 +8,11 @@ numbered links with a zero-based `counter` query. The saved first pages
 advertise 172 bras over six pages and 105 briefs over four pages. The
 Babydolls and Shapewear pages show one and three cards respectively, with no
 pager or stated total. The listing inspector checks category, product-card IDs,
-and page ranges. It drops swim cards and keeps bodies, corsets, and waist
-cinchers from Shapewear. All three saved Shapewear cards fell outside that
+and page ranges. It uses card category links or product IDs matched to
+the saved listing's category data to drop swim. A Bikini Briefs title can
+describe lingerie. A swim category or active swim breadcrumb also excludes
+the PDP during fixed-queue capture. The Shapewear seed keeps bodies,
+corsets, and waist cinchers. All three saved Shapewear cards fell outside that
 filter.
 
 A fixed discovery import from these four saved first pages contains 53 PDPs.

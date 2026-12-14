@@ -2915,6 +2915,10 @@ async function refreshTakeoverProgress() {
 }
 
 function takeoverCategory() {
+  return takeoverCategoryFromEvidence();
+}
+
+function takeoverCategoryFromEvidence(breadcrumbCategory = '') {
   if (window.location.hostname === 'www.bravissimo.com' && window.location.pathname.startsWith('/us/products/'))
     return captureBravissimoProduct().category;
 
@@ -2926,11 +2930,13 @@ function takeoverCategory() {
       if (!item || typeof item !== 'object') continue;
       const types = Array.isArray(item['@type']) ? item['@type'] : [item['@type']];
       if (types.some(type => typeof type === 'string' && /Product$/i.test(type)) && item.category) {
-        return Array.isArray(item.category) ? item.category.join(' / ') : String(item.category);
+        const category = Array.isArray(item.category) ? item.category.join(' / ') : String(item.category);
+        return [category, breadcrumbCategory].filter(Boolean).join(' / ');
       }
     }
   }
-  return document.querySelector('[itemprop="category"], nav.breadcrumbs, .breadcrumbs')?.textContent?.trim() || '';
+  return breadcrumbCategory ||
+    document.querySelector('[itemprop="category"], nav.breadcrumbs, .breadcrumbs')?.textContent?.trim() || '';
 }
 
 async function inspectTakeoverPage(config, mode = 'capture', expect = null, challengeOnly = false) {
@@ -2977,8 +2983,11 @@ async function inspectTakeoverPage(config, mode = 'capture', expect = null, chal
       config.product?.variantTriggers?.find(trigger => trigger.label === 'color')?.selector;
     const colorLinks = selector ? Array.from(document.querySelectorAll(selector), node => node.href)
       .filter(Boolean) : [];
+    const breadcrumbCategory = hook?.scopeCategory?.(document, config);
+    const category = breadcrumbCategory ? takeoverCategoryFromEvidence(breadcrumbCategory) :
+      product.category || takeoverCategory();
     return {kind: 'product', url: window.location.href, documentId: takeoverDocumentId,
-      product: {...product, category: product.category || takeoverCategory()}, colorLinks,
+      product: {...product, category}, colorLinks,
       imageCount: captureGallery(config, 'site').length};
   }
   if (config.listing?.enabled === false)

@@ -90,13 +90,13 @@ test('GAIA accepts sequential filter-preserving pagination and a positive final 
 
 test('Polish catalog scopes keep lingerie-style sleepwear and exclude other sleepwear', () => {
   const include = [
-    'Lace Gown', 'Babydoll Mesh', 'Lace Chemise', 'Satin Slip', 'Long Nightgown', 'Lace Nightdress',
+    'High Bikini Briefs', 'Lace Gown', 'Babydoll Mesh', 'Lace Chemise', 'Satin Slip', 'Long Nightgown', 'Lace Nightdress',
     'Koszula nocna Gaia', 'Koszulka damska nocna Elba', 'Negligée', 'Peignoir lingerie set',
     'Komplet z peniuarem i halką'
   ];
   const exclude = [
     'Pajamas', 'Pyjama set', 'Piżama damska', 'Short pajama set', 'Shortdoll',
-    'Satin Robe', 'Dressing gown', 'Szlafrok', 'Peniuar Midnight', 'Sleep shirt',
+    'Satin Robe', 'Dressing gown', 'Evening Gown', 'Wedding Gown', 'Ball Gown', 'Bridal Gown', 'Szlafrok', 'Peniuar Midnight', 'Sleep shirt',
     'Sleep tee', 'Koszulka Elba', 'Swimwear bikini top', 'Kostium kąpielowy'
   ];
   for (const fixture of fixtures) {
@@ -106,6 +106,10 @@ test('Polish catalog scopes keep lingerie-style sleepwear and exclude other slee
     for (const name of exclude)
       assert.equal(classifyTakeoverScope({name}, config).decision, 'exclude', name);
     assert.equal(classifyTakeoverScope({name: 'Midnight', category: 'Sleepwear'}, config).decision, 'review');
+    assert.equal(classifyTakeoverScope({name: 'Lace Gown', category: 'Dressing Gowns'}, config).decision, 'exclude');
+    for (const category of ['SWIMWEAR', 'Kostiumy kąpielowe', 'Stroje kąpielowe']) {
+      assert.equal(classifyTakeoverScope({name: 'High Bikini Briefs', category}, config).decision, 'exclude');
+    }
     for (const name of ['Pas do pończoch z koronki', 'Pas podwiązkowy', 'Lace Suspender', 'Garter Belt'])
       assert.equal(classifyTakeoverScope({name, category: 'Akcesoria'}, config).decision, 'include', name);
     for (const name of ['Pończochy do pasa', 'Rajstopy', 'Stockings', 'Tights'])

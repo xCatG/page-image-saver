@@ -38,7 +38,7 @@ test('Brazilian queues and take-over keep lingerie-style sleepwear', () => {
       'robe-curto-manga-longa-cetim-bella-luna-preto-35-07-0044-002',
       'kit-de-dormir-pepi-rosa-pale-lilac-40-06-0016-1009',
       'Roupão em cetim', 'Camisa de dormir', 'Camiseta de dormir', 'Pajama set', 'Short pajamas',
-      'Dressing gown', 'Plain sleep shirt', 'Sleep tee', 'Camisola de praia', 'Pijama com camisola',
+      'Dressing gown', 'Evening Gown', 'Wedding Gown', 'Ball Gown', 'Bridal Gown', 'Plain sleep shirt', 'Sleep tee', 'Camisola de praia', 'Pijama com camisola',
     ]],
   ];
   for (const [decision, names] of cases) {

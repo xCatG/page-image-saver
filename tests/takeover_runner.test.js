@@ -1221,3 +1221,20 @@ test('a scoped-empty listing can finish a seed after a verified pager check', as
     }
   }
 });
+
+test('Ewa fixed queues skip a PDP with swim category evidence before capture', async () => {
+  const config = require('../site_config/www.ewa-michalak.pl.json');
+  const url = 'https://' + config.domain + '/product-eng-2095-Bikini-Briefs.html';
+  const product = {name: 'Bikini Briefs', category: 'Swimwear'};
+  const run = rig({[url]: {kind: 'product', url, product, colorLinks: []}}, {},
+    {verifyResult: {storage: 'receiver', status: 'missing'}});
+  const source = discoverySource([url]);
+  source.report.site = config.domain;
+  source.report.listings[0].url = source.report.listings[0].final_url =
+    'https://' + config.domain + '/eng_m_BRIEFS_All-Briefs-203.html';
+  await run.runner().importDiscovery(config, [source]);
+  await run.runner().start();
+  await run.runner().tick();
+  assert.equal(run.memory.run.products[0].status, 'excluded');
+  assert.deepEqual(run.captureCalls, []);
+});

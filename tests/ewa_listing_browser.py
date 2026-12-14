@@ -31,13 +31,17 @@ class EwaListingFixtures(unittest.TestCase):
     def open_listing(self, category, suffix=""):
         url = ORIGIN + PAGES[category][0] + suffix
         fixture = ROOT / "tests/fixtures" / f"ewa-listing-{category}.html"
+        return self.open_fixture(url, fixture.read_text())
+
+    def open_fixture(self, url, html):
         context = self.browser.new_context(service_workers="block")
         self.addCleanup(context.close)
-        context.route("**/*", lambda route: route.fulfill(path=fixture, content_type="text/html; charset=utf-8")
+        context.route("**/*", lambda route: route.fulfill(body=html, content_type="text/html; charset=utf-8")
                       if route.request.url == url and route.request.is_navigation_request() else route.abort())
         page = context.new_page()
         page.goto(url)
         page.add_script_tag(path=ROOT / "extension_helpers.js")
+        page.add_script_tag(path=ROOT / "takeover_runner.js")
         content = (ROOT / "content_script.js").read_text()
         inspector = content[content.index("function takeoverCategory()"):
                             content.index("// A site must be explicitly enabled")]
@@ -61,7 +65,74 @@ class EwaListingFixtures(unittest.TestCase):
                 self.assertEqual(result["next"], ORIGIN + path + "?counter=1" if pages > 1 else None)
                 self.assertEqual(result["filteredEmpty"], queued == 0)
                 for card in result["cards"]:
-                    self.assertNotRegex(card["card_text"].lower(), r"bikini|swim")
+                    self.assertNotRegex(card["card_text"].lower(), r"swim")
+
+    def test_briefs_require_product_specific_swim_evidence(self):
+        page = self.open_listing("briefs")
+        result = self.inspect(page)
+        ids = ("2101", "2234", "2239", "2241", "2095", "2453", "2449")
+        for product_id in ids:
+            with self.subTest(product_id=product_id):
+                self.assertEqual(page.locator(f'#search [data-product_id="{product_id}"]').count(), 1)
+                self.assertFalse(any(f"-{product_id}-" in url for url in result["products"]))
+
+        # Unrelated telemetry categories and the global nav do not describe a card.
+        page.locator('script[type="text/plain"]').evaluate("""script => {
+            script.textContent = script.textContent.replace('"item_list_id":"203"', '"item_list_id":"189"');
+        }""")
+        page.evaluate("""() => {
+            const nav = document.createElement('nav');
+            nav.innerHTML = '<a href="/eng_m_SWIMWEAR-121.html">SWIMWEAR</a>';
+            document.body.prepend(nav);
+            const card = document.querySelector('#search [data-product_id="2095"]');
+            card.insertAdjacentHTML('beforeend', '<a href="/eng_m_SWIMWEAR_Bikini-Bottom-206.html">Bikini Bottom</a>');
+        }""")
+        products = self.inspect(page)["products"]
+        for product_id in ids[:4]:
+            self.assertTrue(any(f"-{product_id}-" in url for url in products))
+        for product_id in ids[4:]:
+            self.assertFalse(any(f"-{product_id}-" in url for url in products))
+
+    def test_pdp_swim_breadcrumb_overrides_lingerie_title_and_product_category(self):
+        probe = json.loads((ROOT / "tests/fixtures/polish-catalog-probes.json").read_text())[0]
+        product = {**probe["product"], "category": "Bras"}
+        gallery = "".join(
+            f'<figure class="photos__figure"><a class="photos__link" href="{href}"></a></figure>'
+            for href in probe["images"]
+        )
+        fixture = f'''<!doctype html><link rel="canonical" href="{probe['url']}">
+        <script type="application/ld+json">{json.dumps(product)}</script>
+        <div id="breadcrumbs" class="breadcrumbs"><div class="list_wrapper"><ol>
+          <li class="category bc-item-1 --more"><a class="category" href="/eng_m_BRAS-119.html">BRAS</a>
+            <ul class="breadcrumbs__sub"><li><a href="/eng_m_SWIMWEAR-121.html">SWIMWEAR</a></li></ul>
+          </li>
+          <li class="category bc-item-2"><a class="category" href="/eng_m_BRAS_Soft-Cup-Bras-with-Underwire-137.html">Soft Cup Bras with Underwire</a></li>
+        </ol></div></div>
+        <div id="projector_photos"><div id="photos_slider">{gallery}</div></div>
+        <div class="traits__item"><span class="traits__label">Colour</span>
+          <span class="traits__values">{probe['trait']}</span></div>'''
+        page = self.open_fixture(probe["url"], fixture)
+        read_scope = """async config => {
+            const inspected = await inspectTakeoverPage(config, 'capture-discovery');
+            return {
+                product: inspected.product,
+                decision: PageImageSaverTakeover.classifyTakeoverScope(inspected.product, config).decision,
+                imageCount: inspected.imageCount,
+            };
+        }"""
+        result = page.evaluate(read_scope, CONFIG)
+        self.assertEqual(result["decision"], "include")
+        self.assertEqual(result["product"]["color"], "black")
+        self.assertEqual(result["imageCount"], 5)
+        crumb = page.locator("#breadcrumbs ol > li.category > a.category").first
+        for label, href in (
+            ("SWIMWEAR", "/eng_m_SWIMWEAR-121.html"),
+            ("Kostiumy kąpielowe", "/pol_m_Kategorie-123.html"),
+            ("Stroje kąpielowe", "/pol_m_Kategorie-123.html"),
+        ):
+            with self.subTest(label=label):
+                crumb.evaluate("(node, [label, href]) => {node.href = href; node.textContent = label;}", [label, href])
+                self.assertEqual(page.evaluate(read_scope, CONFIG)["decision"], "exclude")
 
     def test_shapewear_accepts_specific_lingerie_types(self):
         page = self.open_listing("shapewear")

@@ -131,7 +131,7 @@ for (const row of rows) test(`${row.site} applies lingerie-style sleepwear scope
   ]) assert.equal(classifyTakeoverScope({name, category}, config).decision, 'include', name);
   for (const name of [
     'Pajama Set', 'Pyjamas', 'Short Pajamas', 'Shortdoll', 'Short-Doll Set',
-    'Kimono Sleeve Dressing Gown', 'Lace Robe', 'Sleep Shirt', 'Sleep Tee', 'Sleep T-Shirt',
+    'Kimono Sleeve Dressing Gown', 'Evening Gown', 'Wedding Gown', 'Ball Gown', 'Bridal Gown', 'Lace Robe', 'Sleep Shirt', 'Sleep Tee', 'Sleep T-Shirt',
     'Nightshirt', 'Pijama', 'Piżama', 'Roupão', 'Koszulka', 'Bikini Slip',
     'Matching Pajamas and Chemise Set',
   ]) assert.equal(classifyTakeoverScope({name, category}, config).decision, 'exclude', name);
