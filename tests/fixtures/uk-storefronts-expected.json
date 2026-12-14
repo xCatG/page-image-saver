@@ -1,0 +1,53 @@
+[
+  {
+    "site": "www.pourmoiclothing.com",
+    "file": "pourmoi-rebel-black.html",
+    "url": "https://www.pourmoiclothing.com/products/rebel-underwired-side-support-bra/?styleid=95494",
+    "images": [
+      "https://assets.pourmoiclothing.com/product/65/large/365393_20261207151800.jpg",
+      "https://assets.pourmoiclothing.com/product/65/large/365394_20261207151800.jpg",
+      "https://assets.pourmoiclothing.com/product/65/large/319070_20260302101200.jpg",
+      "https://assets.pourmoiclothing.com/product/65/large/319071_20260302101200.jpg",
+      "https://assets.pourmoiclothing.com/product/65/large/319072_20260302101200.jpg",
+      "https://assets.pourmoiclothing.com/product/65/large/319073_20260302101200.jpg",
+      "https://assets.pourmoiclothing.com/product/65/large/365534_20261207151800.jpg",
+      "https://assets.pourmoiclothing.com/product/65/large/319069_20260302101200.jpg",
+      "https://assets.pourmoiclothing.com/product/65/large/319068_20260302101200.jpg"
+    ],
+    "product": {
+      "color": "Black",
+      "name": "Rebel Underwired Side Support Bra D-J - Black",
+      "offers": {
+        "currency": "USD",
+        "price": "59"
+      },
+      "product_id": "95494",
+      "sku": "84013.112",
+      "category": "Lingerie > Bras > Underwire Bras"
+    }
+  },
+  {
+    "site": "us.panache-lingerie.com",
+    "file": "panache-esme-wildflower.html",
+    "url": "https://us.panache-lingerie.com/shop/product/esme-balcony-bra-wildflower",
+    "images": [
+      "https://cdn11.bigcommerce.com/s-ofvghgrfqn/images/stencil/1600x2127/products/795/4862/10921_A06_1__38577.1709124061.jpg",
+      "https://cdn11.bigcommerce.com/s-ofvghgrfqn/images/stencil/1600x2127/products/795/4863/10921_A06_2__61276.1709124061.jpg",
+      "https://cdn11.bigcommerce.com/s-ofvghgrfqn/images/stencil/1600x2127/products/795/4864/10921_A06_3__74783.1709124062.jpg",
+      "https://cdn11.bigcommerce.com/s-ofvghgrfqn/images/stencil/1600x2127/products/795/4865/10921_A06_4__66913.1709124062.jpg",
+      "https://cdn11.bigcommerce.com/s-ofvghgrfqn/images/stencil/1600x2127/products/795/4866/10921_A06_5__72166.1709124062.jpg",
+      "https://cdn11.bigcommerce.com/s-ofvghgrfqn/images/stencil/1600x2127/products/795/4867/10921_A06_6__29252.1709124063.jpg"
+    ],
+    "product": {
+      "color": "Wildflower",
+      "name": "Esme Balcony Bra - Wildflower",
+      "offers": {
+        "currency": "USD",
+        "price": "37.00"
+      },
+      "product_id": "795",
+      "sku": "10921_A06",
+      "category": null
+    }
+  }
+]

@@ -1019,14 +1019,130 @@
     return {decision:/ブラ|ショーツ|ハーフトップ|ランジェリー|ガーターベルト/.test(text) ? 'include' : 'review', reason:'Wacoal JP product title evidence'};
   }
 
-  const siteHooks = {'wacoal-jp': {
-    productEvidence: wacoalJpEvidence, gallery: wacoalJpGallery,
-    listingUrl: wacoalJpUrl, next: wacoalJpNext, scope: wacoalJpScope,
-    captureEvidence(evidence, gallery, policy) {
-      if (policy !== 'url') throw new Error('Wacoal JP requires URL identity for its mixed-colour gallery');
-      evidence.microdata.gallery = wacoalJpGallery(gallery, evidence.facts.product_id);
+  function ukStorefrontEvidence(document, pageUrl, site) {
+    const fail = reason => { throw productEvidenceError(`${site}: ${reason}`); };
+    const page = new URL(pageUrl);
+    const jsonld = Array.from(document.querySelectorAll('script[type="application/ld+json"]'))
+      .flatMap(node => {
+        try { return [JSON.parse(node.textContent)]; }
+        catch (_) { return []; }
+      });
+    const products = jsonld.filter(item => item?.['@type'] === 'Product');
+    if (products.length !== 1) fail('expected one structured product');
+    const raw = products[0];
+    const evidence = captureProductEvidence(jsonld);
+    const facts = evidence.facts;
+    if (!facts.name || !facts.sku || facts.offers.currency !== 'USD' ||
+        !/^\d+(?:\.\d{1,2})?$/.test(facts.offers.price || '') || Number(facts.offers.price) <= 0)
+      fail('missing title, SKU or USD offer');
+    facts.category = raw.category || null;
+    return {page, raw, evidence, facts, fail};
+  }
+
+  function pourMoiEvidence(document, pageUrl) {
+    const {page, raw, evidence, facts, fail} = ukStorefrontEvidence(document, pageUrl, 'Pour Moi');
+    let declared;
+    try { declared = new URL(raw.url); }
+    catch (_) { fail('missing structured product URL'); }
+    const styles = page.searchParams.getAll('styleid');
+    const style = styles[0] || null;
+    if (page.origin !== 'https://www.pourmoiclothing.com' || page.username || page.password ||
+        declared.origin !== page.origin || declared.username || declared.password ||
+        declared.pathname !== page.pathname || styles.length > 1 ||
+        declared.searchParams.get('styleid') !== style) fail('structured product URL differs from the visited style');
+    if (!facts.color) fail('missing structured colour');
+    facts.product_id = style;
+    return evidence;
+  }
+
+  function pourMoiGallery(document, selector) {
+    const urls = new Set(Array.from(document.querySelectorAll(selector), node => node.getAttribute('zoom'))
+      .filter(raw => /^https:\/\/assets\.pourmoiclothing\.com\/product\/\d+\/large\/\d+_\d+\.jpe?g$/i.test(raw || '')));
+    if (!urls.size) throw productEvidenceError('Pour Moi: no large product-gallery URLs');
+    return [...urls];
+  }
+
+  function panacheImage(raw) {
+    const match = raw?.match(/^https:\/\/cdn11\.bigcommerce\.com\/s-ofvghgrfqn\/images\/stencil\/(\d+x\d+)\/products\/(\d+)\/(\d+)\/([\w.-]+\.jpe?g)(?:\?c=1)?$/i);
+    return match && {size: match[1], id: match[2], view: match[3], filename: match[4]};
+  }
+
+  function panacheEvidence(document, pageUrl) {
+    const {page, raw, evidence, facts, fail} = ukStorefrontEvidence(document, pageUrl, 'Panache');
+    const alternate = document.querySelector('link[rel="alternate"][hreflang="en-US"]')?.href;
+    const samePdp = url => {
+      try {
+        const value = new URL(url);
+        return value.origin === page.origin && value.pathname === page.pathname &&
+          !value.username && !value.password;
+      } catch (_) { return false; }
+    };
+    if (page.origin !== 'https://us.panache-lingerie.com' || page.username || page.password ||
+        !samePdp(alternate)) fail('US alternate differs from the visited product');
+    const active = document.querySelector('a.swatch.router-link-exact-active[aria-label]');
+    const titleColor = facts.name.match(/ - (.+)$/)?.[1].trim();
+    const color = active ? active.getAttribute('aria-label')?.trim() : titleColor;
+    if (!color || (active && !samePdp(active.href)) ||
+        (titleColor && titleColor.toLowerCase() !== color.toLowerCase()))
+      fail('missing or conflicting selected colour');
+    const lead = panacheImage(Array.isArray(raw.image) ? raw.image[0] : raw.image);
+    if (!lead?.filename.startsWith(`${facts.sku}_`)) fail('structured lead image differs from the SKU');
+    facts.color = color;
+    facts.product_id = lead.id;
+    evidence.microdata = {url: page.href, color, productID: lead.id,
+      field_sources: {url: 'visited URL confirmed by US alternate',
+        color: active ? 'active swatch aria-label' : 'Product JSON-LD title',
+        productID: 'Product JSON-LD image path'}};
+    return evidence;
+  }
+
+  function panacheGallery(document, selector, facts) {
+    const views = new Map();
+    const proxy = 'https://cdnb2c.panache-lingerie.com/?url=';
+    for (const node of document.querySelectorAll(selector)) {
+      const src = node.getAttribute('src') || '';
+      if (!src.startsWith('https://panache-lingerie.com/cdn-cgi/image/') || !src.includes(proxy)) continue;
+      const url = new URL(proxy + src.split(proxy)[1]).searchParams.get('url');
+      const image = panacheImage(url);
+      if (image?.id === facts.product_id && image.filename.startsWith(`${facts.sku}_`)) {
+        const [width, height] = image.size.split('x').map(Number);
+        const area = width * height;
+        if (!views.has(image.view) || area > views.get(image.view).area)
+          views.set(image.view, {url, area});
+      }
     }
-  }};
+    if (!views.size) throw productEvidenceError('Panache: no product-gallery URLs for the selected SKU');
+    return [...views.values()].map(view => view.url);
+  }
+
+  function ukStorefrontScope(product) {
+    const text = `${product?.category || ''} ${product?.name || ''}`;
+    if (/\b(swim\w*|bikinis?|tankinis?|beach\w*|kaftans?|sarongs?|nightwear|sleepwear|pyjamas?|pajamas?|leggings|accessories|stockings?|hold[- ]ups)\b/i.test(text))
+      return {decision: 'exclude', reason: 'Product category or title is outside lingerie scope'};
+    const lingerie = /\b(bras?|bralettes?|briefs?|knickers?|panties|thongs?|bodies|bodysuits?|bodyshapers?|body|shapewear|basques?|bustiers?|corsets?|suspenders?|chemises?|babydolls?|brazilian|shorty)\b/i.test(text);
+    return {decision: lingerie ? 'include' : 'review', reason: 'Lingerie category or product title evidence'};
+  }
+
+  const siteHooks = {
+    'wacoal-jp': {
+      productEvidence: wacoalJpEvidence, gallery: wacoalJpGallery,
+      listingUrl: wacoalJpUrl, next: wacoalJpNext, scope: wacoalJpScope,
+      captureEvidence(evidence, gallery, policy) {
+        if (policy !== 'url') throw new Error('Wacoal JP requires URL identity for its mixed-colour gallery');
+        evidence.microdata.gallery = wacoalJpGallery(gallery, evidence.facts.product_id);
+      }
+    },
+    'pourmoi-webforms': {
+      productEvidence: pourMoiEvidence, pageGallery: pourMoiGallery, scope: ukStorefrontScope,
+      skipExcluded: true, visitedIdentity: true,
+      // The inactive stock-alert form embeds a widget on ordinary product pages.
+      nonChallengeWidget: '.notify-panel-form .notify-panel-captcha[data-sitekey]'
+    },
+    'panache-bigcommerce': {
+      productEvidence: panacheEvidence, pageGallery: panacheGallery, scope: ukStorefrontScope,
+      skipExcluded: true, visitedIdentity: true
+    }
+  };
 
   function wacoalJpNext(onclick, pageUrl) {
     if (!onclick) return null;
