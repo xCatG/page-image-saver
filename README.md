@@ -239,3 +239,13 @@ read the saved `start=` pagination target without executing inline JavaScript.
 No colour/filter expansion. Pause on challenges, 403 or 429. Owner smoke is still
 required; Chrome Complete fixtures retain rewritten local paths and do not prove
 remote URLs for every image. Runtime never reconstructs those URLs.
+
+### Headed take-over and new storefronts (1.0.28)
+
+`scripts/headed_takeover.py` runs the take-over in headed Linux Playwright on the owner's machine, with extension pacing and the same pause rules ([recipe](docs/headed-takeover.md)). New per-site configs, each with notes on scope, gallery and colour rules:
+
+- UK: [Pour Moi](docs/sites/www.pourmoiclothing.com.md), [Panache group](docs/sites/us.panache-lingerie.com.md)
+- Poland: [Ewa Michalak](docs/sites/www.ewa-michalak.pl.md), [GAIA](docs/sites/www.gaia.com.pl.md), [Gorsenia](docs/sites/sklep.gorsenia.pl.md)
+- Brazil: [HOPE](docs/sites/www.hopeoficial.com.br.md), [Loungerie](docs/sites/www.loungerie.com.br.md)
+
+Sleepwear is limited to lingerie styles (babydolls, chemises, slips, nightgowns, peignoir sets); pajamas, robes and swim are excluded.
