@@ -220,7 +220,9 @@
       }
       return save(run);
     }
-    async function importDiscovery(config, sources) {
+    async function importDiscovery(config, sources, maxProducts) {
+      if (maxProducts !== undefined && (!Number.isSafeInteger(maxProducts) || maxProducts < 1))
+        throw new Error('max products must be a positive integer');
       captureColorPolicy(config);
       const existing = await read();
       if (['running', 'paused'].includes(existing?.status))
@@ -280,7 +282,7 @@
       // Validate every source before replacing the saved run.
       const run = {version: KEY_VERSION, generation: (existing?.generation || 0) + 1,
         status: 'preview', domain, mode: 'capture-discovery', config,
-        seedUrl: products.keys().next().value, previews: [], products: [...products.values()],
+        seedUrl: products.keys().next().value, previews: [], products: [...products.values()].slice(0, maxProducts),
         preview: {fixedQueue: true}, listings: {queue: [], visited: [], discoveryComplete: true},
         current: null, lastNavigationStarted: null, nextNavigationAt: null,
         pacing: pacingFor(config), loadFailures: {}, reason: null};

@@ -253,11 +253,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (['takeoverStart', 'takeoverResume'].includes(message.action) && await readActiveFeed())
       throw new Error('Shopify feed active; wait for it to finish before take-over');
     if (['takeoverPreview', 'takeoverImportDiscovery'].includes(message.action)) {
-      if (!sender.tab || new URL(sender.tab.url).hostname !== message.config?.domain)
+      const fromOptions = message.action === 'takeoverImportDiscovery' &&
+        sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL('settings.html');
+      if (!fromOptions && (!sender.tab || new URL(sender.tab.url).hostname !== message.config?.domain))
         throw new Error('preview must come from the configured site tab');
       if (message.action === 'takeoverImportDiscovery') {
         if (message.reuse !== true && !Array.isArray(message.sources)) throw new Error('discovery sources are missing');
-        return takeoverRunner.importDiscovery(message.config, message.reuse === true ? undefined : message.sources);
+        return takeoverRunner.importDiscovery(message.config, message.reuse === true ? undefined : message.sources,
+          fromOptions ? message.maxProducts : undefined);
       }
       return takeoverRunner.preview(message.config, message.page, message.mode);
     }
