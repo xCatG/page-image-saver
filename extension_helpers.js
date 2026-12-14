@@ -1134,6 +1134,135 @@
     return {decision: lingerie ? 'include' : 'review', reason: 'Lingerie category or product title evidence'};
   }
 
+  function polishCatalogProduct(doc, pageUrl, config, readJsonLd) {
+    const fail = reason => { throw productEvidenceError(config.domain + ' product: ' + reason); };
+    const page = new URL(pageUrl);
+    const canonical = doc.querySelector('link[rel="canonical"]')?.href;
+    if (!canonical || page.origin !== 'https://' + config.domain ||
+        !sameDocumentUrl(canonical, page.origin + page.pathname)) fail('canonical mismatch');
+
+    const jsonld = readJsonLd();
+    const products = jsonld.filter(node => node?.['@type'] === 'Product');
+    if (products.length !== 1) fail('missing or ambiguous Product JSON-LD');
+    const [raw] = products;
+    const {facts} = captureProductEvidence(products);
+    const brand = typeof raw?.brand === 'string' ? raw.brand : raw?.brand?.name || null;
+    const price = Number(facts.offers.price);
+    if (!facts.name || price <= 0 || !Number.isFinite(price) ||
+        facts.offers.currency !== config.currency) fail('missing title or local offer');
+
+    let color = facts.color;
+    let colorSource = 'Product JSON-LD color';
+    let productID = facts.product_id;
+    if (config.platform === 'idosell') {
+      const style = page.pathname.match(/^\/product-eng-(\d+)-[^/]+\.html$/)?.[1];
+      if (!style || productID !== 'mpn:' + style) fail('style does not match English product path');
+      const trait = Array.from(doc.querySelectorAll('.traits__item')).find(row =>
+        row.querySelector('.traits__label')?.textContent.trim() === 'Colour');
+      color = trait?.querySelector('.traits__values')?.textContent.trim() || color;
+      colorSource = trait ? 'Colour trait' : colorSource;
+      if ((!color || /^czarny$/i.test(color)) && /\bblack\b/i.test(facts.name)) {
+        color = 'black';
+        colorSource = trait ? 'Czarny Colour trait and English product title' : 'English product title';
+      }
+    } else if (config.platform === 'magento-gaia') {
+      if (!facts.sku || !raw?.url || !sameDocumentUrl(raw.url, canonical)) fail('SKU or product URL mismatch');
+      if (brand !== 'GAIA') fail('brand is outside GAIA scope');
+    } else {
+      const id = page.pathname.match(/^\/[^/]+,3,\d+,(\d+)$/)?.[1];
+      if (!id || !facts.sku) fail('missing Comarch product ID or SKU');
+      productID = id;
+      color = doc.querySelector('.button-option-variants[data-selected="true"][title]')?.getAttribute('title')?.trim() || color;
+      colorSource = 'selected Comarch colour option or Product JSON-LD color';
+    }
+    const microdata = {name: facts.name, sku: facts.sku, productID, color, brand,
+      url: canonical, offers: {price: price.toFixed(2), priceCurrency: config.currency},
+      field_sources: {color: color ? colorSource : 'no page colour found',
+        offers: 'Product JSON-LD offers', url: 'canonical link'}};
+    if (config.platform === 'idosell') microdata.mpn = productID.slice(4);
+    const normalized = captureProductEvidence([], microdata);
+    return {...normalized, jsonld};
+  }
+
+  function polishCatalogGallery(doc, config, pageUrl) {
+    const page = new URL(pageUrl);
+    const slug = page.pathname.slice(1).split(',')[0];
+    const style = page.pathname.match(/^\/product-eng-(\d+)-/)?.[1];
+    const urls = Array.from(doc.querySelectorAll(config.product.allImagesSelector), node => {
+      const raw = node.getAttribute(config.product.galleryAttribute);
+      if (!raw) throw new Error(config.domain + ' gallery: missing original URL');
+      const url = new URL(raw, page.origin);
+      const path = url.pathname;
+      const image = path.split('/').pop();
+      const valid = config.platform === 'idosell' ? style &&
+        /^\/hpeciai\/[a-f0-9]+\/eng_pl_[^/]+\.(?:webp|jpe?g|png)$/i.test(path) &&
+        new RegExp('-' + style + '(?:_\\d+)?\\.[a-z]+$', 'i').test(image) :
+        config.platform === 'magento-gaia' ?
+          /^\/media\/catalog\/product\/cache\/\d+\/image\/2000x3000\/[a-f0-9]+\/[^/]+\/[^/]+\/[^/]+\.(?:jpe?g|png|webp)$/i.test(path) :
+          /^\/img\/\d+\/[^/]+$/.test(path) && (image === slug || image.replace(/\.(?:jpe?g|png|webp)$/i, '') === slug);
+      if (!valid || url.origin !== 'https://' + config.domain || url.username || url.password ||
+          url.search || url.hash) throw new Error(config.domain + ' gallery: invalid original URL');
+      return url.href;
+    });
+    if (!urls.length) throw new Error(config.domain + ' gallery: no original photos');
+    return [...new Set(urls)];
+  }
+
+  function polishCatalogScope(product) {
+    const normalize = value => String(value || '').toLowerCase().normalize('NFD')
+      .replace(/\p{M}/gu, '').replace(/ł/g, 'l').replace(/[-_]/g, ' ');
+    const name = normalize(product?.name);
+    const category = normalize(product?.category);
+    const text = name + ' ' + category;
+    if (/(?:kapielow|plazow|swim|bikini top|bikini bottom|meski|dzieciec|akcesori|przedluz|plyn do|\baccessories\b)/.test(text))
+      return {decision: 'exclude', reason: 'swim, accessories or other out-of-scope product'};
+    if (/\b(?:pid?zam\w*|pajamas?|pyjamas?|short\s*dolls?|szlafrok\w*|robes?|dressing gowns?|sleep shirts?|(?:t |sleep )?tees?|t shirts?)\b/.test(name))
+      return {decision: 'exclude', reason: 'out-of-scope sleepwear'};
+    const peignoir = /\b(?:peniuar\w*|peignoir\w*)\b/.test(name);
+    const peignoirSet = peignoir && /\b(?:sets?|komplet\w*|zestaw\w*)\b/.test(name);
+    const lingerieSleep = /\b(?:babydolls?|chemises?|slips?|nightgowns?|nightdress(?:es)?|negligees?|halka|halki)\b/.test(name) || /\bkoszul\w*\b.*\bnocn\w*\b/.test(name);
+    if (lingerieSleep || peignoirSet)
+      return {decision: 'include', reason: 'lingerie-style sleepwear product'};
+    if (peignoir || /\bkoszulk\w*\b/.test(name))
+      return {decision: 'exclude', reason: 'standalone peignoir or plain sleep shirt'};
+    if (/(?:biustonosz|figi|majtki|stringi|brazylian|\b(?:bras?|briefs?|thongs?|panties|body|bodysuits?)\b)/.test(text))
+      return {decision: 'include', reason: 'lingerie product'};
+    return {decision: 'review', reason: 'unclear product category'};
+  }
+
+  function gaiaListing(doc, pageUrl, config) {
+    const page = new URL(pageUrl);
+    if (page.origin !== 'https://' + config.domain ||
+        !/^\/(?:biustonosz|majtki|odziez\/body|na-noc\/koszule-nocne)\/filtr\/marka-1\/gaia-1\/$/.test(page.pathname) ||
+        (page.search && !/^\?p=[1-9]\d*$/.test(page.search)))
+      throw new Error('GAIA discovery requires a supported GAIA-filtered category');
+    const sleepCategory = page.pathname.startsWith('/na-noc/');
+    const cards = Array.from(doc.querySelectorAll(config.listing.productLinkSelector), anchor => {
+      const card = anchor.closest('.product-list-item');
+      const brand = card.querySelector('span.brand')?.textContent.trim();
+      if (brand !== 'GAIA') throw new Error('GAIA discovery: grid does not match the GAIA brand filter');
+      const url = new URL(anchor.href);
+      if (url.origin !== page.origin || !/^\/[^/]+$/.test(url.pathname) || url.search || url.hash)
+        throw new Error('GAIA discovery: invalid product link');
+      const card_text = anchor.getAttribute('title') || '';
+      return {url: url.href, card_text};
+    }).filter(card => {
+      const decision = polishCatalogScope({name: card.card_text}).decision;
+      return decision === 'include' || (!sleepCategory && decision === 'review');
+    });
+    const nextLink = doc.querySelector(config.listing.pagination.nextSelector);
+    const next = nextLink ? new URL(nextLink.href) : null;
+    const current = Number(page.searchParams.get('p') || 1);
+    const active = doc.querySelector('.pager-container .pagination li.active > a');
+    const matchesPage = Number(active?.textContent.trim()) === current;
+    if (next && (!matchesPage || next.origin !== page.origin || next.pathname !== page.pathname ||
+        next.search !== '?p=' + (current + 1) || next.hash))
+      throw new Error('GAIA discovery: unexpected next page');
+    const last = doc.querySelector(config.listing.endCheck.selector);
+    return {cards, products: cards.map(card => card.url), next: next?.href || null,
+      end: {type: 'explicit', present: matchesPage && !!last && !next}};
+  }
+
   const siteHooks = {
     'wacoal-jp': {
       productEvidence: wacoalJpEvidence, gallery: wacoalJpGallery,
@@ -1152,6 +1281,10 @@
     'panache-bigcommerce': {
       productEvidence: panacheEvidence, pageGallery: panacheGallery, scope: ukStorefrontScope,
       skipExcluded: true, visitedIdentity: true
+    },
+    'polish-catalog': {
+      productEvidence: polishCatalogProduct, documentGallery: polishCatalogGallery,
+      scope: polishCatalogScope, inspectListing: gaiaListing
     }
   };
 

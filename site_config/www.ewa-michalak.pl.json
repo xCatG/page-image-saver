@@ -1,0 +1,20 @@
+{
+  "domain": "www.ewa-michalak.pl",
+  "platform": "idosell",
+  "locale": "en",
+  "market": "pl",
+  "currency": "EUR",
+  "colorVariantStrategy": "separate-url",
+  "listing": {
+    "enabled": false,
+    "reason": "Save an English listing with product cards and pagination before configuring discovery."
+  },
+  "product": {
+    "pathPattern": "^/product-eng-[0-9]+-[^/]+\\.html$",
+    "pageSelector": "#projector_photos",
+    "allImagesSelector": "#photos_slider .photos__figure:not(.slick-cloned) a.photos__link[href*='/eng_pl_']",
+    "galleryAttribute": "href",
+    "renditionResolver": "polish-catalog",
+    "lazyLoad": false
+  }
+}

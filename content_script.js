@@ -2521,7 +2521,7 @@ function captureBareNecessitiesProduct() {
 function capturePageProductEvidence(config = null) {
   const hook = globalThis.PageImageSaverHelpers.siteHooks?.[config?.product?.renditionResolver];
   if (hook && new RegExp(config.product.pathPattern).test(window.location.pathname))
-    return hook.productEvidence(document, window.location.href);
+    return hook.productEvidence(document, window.location.href, config, () => captureJsonLd());
 
   if (window.location.hostname === 'www.bravissimo.com' && window.location.pathname.startsWith('/us/products/')) {
     const result = captureBravissimoProduct();
@@ -2644,7 +2644,9 @@ function captureGallery(config, mode) {
   if (mode === 'site' && hook?.pageGallery)
     return hook.pageGallery(document, config.product.allImagesSelector, capturePageProduct(config));
 
-  if (mode === 'site' && hook)
+  if (mode === 'site' && hook?.documentGallery)
+    return hook.documentGallery(document, config, window.location.href);
+  if (mode === 'site' && hook?.gallery)
     return hook.gallery(
       [...Array.from(document.querySelectorAll(config.product.allImagesSelector), node => node.getAttribute('href')),
         document.querySelector('meta[property="og:image"]')?.content],
@@ -2979,6 +2981,12 @@ async function inspectTakeoverPage(config, mode = 'capture', expect = null, chal
   }
   if (config.listing?.enabled === false)
     throw new Error('Discovery needs saved listing evidence for pagination and totals');
+  const inspectListing = globalThis.PageImageSaverHelpers.siteHooks?.[config.listing?.inspector]?.inspectListing;
+  if (inspectListing) {
+    const listing = inspectListing(document, window.location.href, config);
+    return {kind: 'listing', url: window.location.href, documentId: takeoverDocumentId,
+      locale: document.documentElement.lang || null, ...listing};
+  }
   const selector = config.listing?.productLinkSelector;
   const nextSelector = config.listing?.pagination?.nextSelector;
   if (!selector || !nextSelector) throw new Error('listing selectors are missing');
