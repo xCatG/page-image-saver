@@ -1,0 +1,27 @@
+{
+  "domain": "www.hopeoficial.com.br",
+  "platform": "vtex-io",
+  "locale": "pt-BR",
+  "market": "br",
+  "currency": "BRL",
+  "colorVariantStrategy": "separate-url",
+  "listing": {
+    "enabled": false,
+    "reason": "Import the fixed queue built from the saved product sitemaps."
+  },
+  "product": {
+    "pathPattern": "^/[a-z0-9-]+/p$",
+    "renditionResolver": "vtex-br",
+    "dataSelector": "template[data-varname=\"__STATE__\"]",
+    "allImagesSelector": "img.hopelingerie-product-mosaic-3-x-productImageTag--main",
+    "fieldSources": {
+      "name": "VTEX __STATE__ productName",
+      "sku": "URL-bound Product JSON-LD sku",
+      "productID": "VTEX __STATE__ productId",
+      "color": "VTEX __STATE__ Cor em Atributo de Produto or Cor property",
+      "price": "URL-bound Product JSON-LD default SKU offer",
+      "priceCurrency": "URL-bound Product JSON-LD priceCurrency"
+    },
+    "lazyLoad": false
+  }
+}

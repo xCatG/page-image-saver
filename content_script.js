@@ -2619,7 +2619,9 @@ function capturePageProductEvidence(config = null) {
 }
 
 function capturePageProduct(config = null) {
-  return capturePageProductEvidence(config).facts;
+  const {facts, microdata} = capturePageProductEvidence(config);
+  return config?.product?.renditionResolver === 'vtex-br' && microdata
+    ? {...facts, category: microdata.category} : facts;
 }
 
 function captureProductSeen(config, product = capturePageProduct(config)) {
@@ -2645,7 +2647,7 @@ function captureGallery(config, mode) {
     return hook.pageGallery(document, config.product.allImagesSelector, capturePageProduct(config));
 
   if (mode === 'site' && hook?.documentGallery)
-    return hook.documentGallery(document, config, window.location.href);
+    return hook.documentGallery(document, config, window.location.href, () => captureJsonLd());
   if (mode === 'site' && hook?.gallery)
     return hook.gallery(
       [...Array.from(document.querySelectorAll(config.product.allImagesSelector), node => node.getAttribute('href')),
@@ -2938,7 +2940,7 @@ async function inspectTakeoverPage(config, mode = 'capture', expect = null, chal
     ? hook?.nonChallengeWidget : null;
   const markerSelector = 'iframe[src*="captcha"], .g-recaptcha, [data-sitekey]';
   const hasChallengeMarker = widget
-    ? Array.from(document.querySelectorAll(markerSelector)).some(node => !node.matches(widget))
+    ? Array.from(document.querySelectorAll(markerSelector)).some(node => !(typeof widget === 'function' ? widget(node, config) : node.matches(widget)))
     : document.querySelector(markerSelector);
   if (/verify you are human|unusual traffic|access denied|captcha|bot challenge/i.test(challengeText) ||
       hasChallengeMarker) {
@@ -2966,8 +2968,8 @@ async function inspectTakeoverPage(config, mode = 'capture', expect = null, chal
     await globalThis.PageImageSaverHelpers.waitForAutoCaptureReady(() => {
       let gallery = [], galleryError = null;
       try { gallery = captureGallery(config, 'site'); } catch (error) {
-        // Shirohato errors contain condition/index only, never raw URL values.
-        if (config.product?.renditionResolver === 'shirohato') galleryError = error.message;
+        // These resolvers report only the failed condition or index.
+        if (['shirohato', 'vtex-br'].includes(config.product?.renditionResolver)) galleryError = error.message;
       }
       return {productSeen: true, gallery, galleryError};
     }, {timeoutMs: 8000, pollMs: 200});
@@ -3105,7 +3107,7 @@ setTimeout(async () => {
         const product = capturePageProduct(config);
         let gallery = [], galleryError = null;
         try { gallery = captureGallery(config, 'site'); } catch (error) {
-          if (config.product?.renditionResolver === 'shirohato') galleryError = error.message;
+          if (['shirohato', 'vtex-br'].includes(config.product?.renditionResolver)) galleryError = error.message;
         }
         return {productSeen: captureProductSeen(config, product), gallery, galleryError};
       }, {timeoutMs: 8000, pollMs: 200,

@@ -1,0 +1,46 @@
+[
+  {
+    "fixture": "vtex-br-hope.html",
+    "domain": "www.hopeoficial.com.br",
+    "url": "https://www.hopeoficial.com.br/sutia-amamentacao-em-microfibra-bege-ballet-0m271550/p",
+    "facts": {
+      "name": "Sutiã Amamentação Em Microfibra Bege Ballet",
+      "sku": "00027010",
+      "product_id": "8507",
+      "color": "Bege Ballet",
+      "offers": {
+        "price": "198.9",
+        "currency": "BRL"
+      }
+    },
+    "images": [
+      "https://hopelingerie.vtexassets.com/arquivos/ids/291073-1200-auto?width=1200&height=auto&aspect=true",
+      "https://hopelingerie.vtexassets.com/arquivos/ids/291074-1200-auto?width=1200&height=auto&aspect=true",
+      "https://hopelingerie.vtexassets.com/arquivos/ids/291075-1200-auto?width=1200&height=auto&aspect=true",
+      "https://hopelingerie.vtexassets.com/arquivos/ids/291076-1200-auto?width=1200&height=auto&aspect=true"
+    ]
+  },
+  {
+    "fixture": "vtex-br-loungerie.html",
+    "domain": "www.loungerie.com.br",
+    "url": "https://www.loungerie.com.br/sutia-balconet-underwire-renda-true-love-branco-10-10-0019-001/p",
+    "facts": {
+      "name": "Sutiã Balconet Underwire Renda True Love Branco",
+      "sku": "158935",
+      "product_id": "21813",
+      "color": "Branco",
+      "offers": {
+        "price": "178.51",
+        "currency": "BRL"
+      }
+    },
+    "images": [
+      "https://loungerieqa.vtexassets.com/arquivos/ids/744594/10100019_001_1-SUTIA-BALCONET-UNDERW-RENDA-TRUE-LOVE.png?v=639317268083800000",
+      "https://loungerieqa.vtexassets.com/arquivos/ids/744108/10100019_001_2-SUTIA-BALCONET-UNDERW-RENDA-TRUE-LOVE.jpg?v=639318373511270000",
+      "https://loungerieqa.vtexassets.com/arquivos/ids/744146/10100019_001_3-SUTIA-BALCONET-UNDERW-RENDA-TRUE-LOVE.jpg?v=639318373511370000",
+      "https://loungerieqa.vtexassets.com/arquivos/ids/744167/10100019_001_4-SUTIA-BALCONET-UNDERW-RENDA-TRUE-LOVE.jpg?v=639318373511430000",
+      "https://loungerieqa.vtexassets.com/arquivos/ids/744185/10100019_001_5-SUTIA-BALCONET-UNDERW-RENDA-TRUE-LOVE.jpg?v=639318373511500000",
+      "https://loungerieqa.vtexassets.com/arquivos/ids/744202/10100019_001_6-SUTIA-BALCONET-UNDERW-RENDA-TRUE-LOVE.jpg?v=639318373511600000"
+    ]
+  }
+]
