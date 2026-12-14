@@ -13,4 +13,4 @@ node scripts/build-vtex-br-queue.js www.loungerie.com.br \
   /path/to/queues /path/to/03-product-0.body
 ```
 
-The source sitemap in the `lingerie_trends` repository is under `.agent-handoff/loungerie-scout/evidence/`. Import only the queue JSON. The review, exclusion and count files record the disposition of the other sitemap entries. In these slugs, `calcinha biquíni` and `calcinha fio biquíni` describe underwear cuts.
+The source sitemap in the `lingerie_trends` repository is under `.agent-handoff/loungerie-scout/evidence/`. Import only the queue JSON. The review, exclusion and count files record the disposition of the other sitemap entries. In these slugs, `calcinha biquíni` and `calcinha fio biquíni` describe underwear cuts. Lingerie-style sleepwear includes camisolas and camisola-and-robe sets. Pajamas, shortdoll sets, standalone robes, plain sleep shirts and tees are excluded.

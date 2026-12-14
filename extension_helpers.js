@@ -1281,8 +1281,16 @@
       return result('exclude', 'resort');
     if (/\b(cuecas?|masculin[oa]s?|infanti[ls]|meninos?|meninas?)\b/.test(text))
       return result('exclude', 'men or children');
-    if (/\b(camisolas?|pijamas?|robes?|short ?dolls?|baby ?dolls?|sleepwear|roupao|de dormir)\b/.test(text))
+    const lingerieSleep = /\b(camisolas?|baby ?dolls?|chemises?|slips?|night ?gowns?|night ?dress(?:es)?|negligees?|peignoirs?)\b/;
+    const casualSleep = /\b(pijamas?|pajamas?|pyjamas?|short ?dolls?|night ?shirts?|sleep (?:shirts?|tees?|t shirts?)|(?:camisas?|camisetas?|camisetes?|kits?) de dormir)\b/;
+    const robe = /\b(robes?|roupao|roupoes|dressing gowns?)\b/;
+    // A leading garment name takes precedence over a collection name in the slug.
+    // A camisola and robe sold as one set is a peignoir-style set.
+    const namedLingerieSleep = name.match(lingerieSleep);
+    if ((casualSleep.test(name) && namedLingerieSleep?.index !== 0) ||
+        (robe.test(name) && !namedLingerieSleep))
       return result('exclude', 'sleepwear');
+    if (namedLingerieSleep) return result('include', 'lingerie sleepwear');
     if (/\b(acessorios?|extensor|alcas? conectoras?|cinta liga|ligas?|meias?(?! taca)|pantufas?|protetor|body tape|fashion tape|body chain|presilhas?|piranha.*hair|fita|realcador.*adesivo|bojos? (?:avulsos?|pad))\b/.test(text))
       return result('exclude', 'accessories');
     if (/\b(shapewear|modelador(?:a|as|es)?|segunda pele)\b/.test(text))
@@ -1291,6 +1299,11 @@
       return result('exclude', 'activewear');
     if (/\b(sacolas?|bolsas?|necessaire|garrafas?|viseiras?|bones?|sandalias?|mascaras?|livros?|berloques?|malas?|copos?|cintos?|vibrador(?:es)?|esmaltes?|velas?|locao|calda|oleo|sugador|lubrificante|home spray)\b/.test(text))
       return result('exclude', 'other merchandise');
+    // Merchandising categories can combine pajamas and camisolas. Use the title for those.
+    const categoryLingerieSleep = lingerieSleep.test(category);
+    const categoryCasualSleep = casualSleep.test(category) || robe.test(category);
+    if (categoryLingerieSleep && !categoryCasualSleep) return result('include', 'lingerie sleepwear');
+    if (categoryCasualSleep && !categoryLingerieSleep) return result('exclude', 'sleepwear');
     if (/^conjunto\b/.test(name) && /\bsutias?\b/.test(name))
       return result('include', 'lingerie sets');
     if (/^conjunto\b/.test(name))

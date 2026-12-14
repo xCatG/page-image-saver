@@ -20,3 +20,33 @@ test('VTEX BR scope recognizes beachwear without excluding underwear cuts or dem
   }
   assert.equal(vtexBrScope({name:'regata-em-microfibra-naked-preto'}).decision, 'review');
 });
+
+test('Brazilian queues and take-over keep lingerie-style sleepwear', () => {
+  const loungerie = require('../site_config/www.loungerie.com.br.json');
+  const cases = [
+    ['include', [
+      'camisola-alcas-finas-em-renda-e-microfibra-love-stories-bege-ballet-00l11550',
+      'camisola-alcas-finas-em-microfibra-e-love-stories-pijama-vermelho-cherry-00l11550',
+      'baby-doll-alcas-finas-em-cetim-com-renda-love-stories-glow-pink-volupia-0lcs1870',
+      'kit-camisola-e-robe-cetim-bella-luna-preto-con-35-05-0131-316',
+      'Lace chemise', 'Satin slip', 'Nightgown', 'Nightdress', 'Négligée', 'Peignoir set',
+    ]],
+    ['exclude', [
+      'pijama-longo-em-viscose-dreams-preto-com-poa-off-white-00mcl010',
+      'short-doll-alcas-finas-em-renda-e-microfibra-love-stories-bege-ballet-00lcs550',
+      'shortdoll-cetim-renda-angelina-nude-35-17-0066-96',
+      'robe-curto-manga-longa-cetim-bella-luna-preto-35-07-0044-002',
+      'kit-de-dormir-pepi-rosa-pale-lilac-40-06-0016-1009',
+      'Roupão em cetim', 'Camisa de dormir', 'Camiseta de dormir', 'Pajama set', 'Short pajamas',
+      'Dressing gown', 'Plain sleep shirt', 'Sleep tee', 'Camisola de praia', 'Pijama com camisola',
+    ]],
+  ];
+  for (const [decision, names] of cases) {
+    for (const name of names) {
+      assert.equal(vtexBrScope({name}).decision, decision, name);
+      for (const site of [config, loungerie]) {
+        assert.equal(classifyTakeoverScope({name, category: 'Pijamas e Camisolas'}, site).decision, decision, name);
+      }
+    }
+  }
+});

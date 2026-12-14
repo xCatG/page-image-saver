@@ -13,4 +13,4 @@ node scripts/build-vtex-br-queue.js www.hopeoficial.com.br \
   /path/to/queues /path/to/03-product-0.body /path/to/04-product-1.body
 ```
 
-The source sitemaps in the `lingerie_trends` repository are under `.agent-handoff/hope-scout/evidence/`. Import only the queue JSON. The review, exclusion and count files record the disposition of the other sitemap entries. Queue scope comes from slug evidence. It treats recognizable sleepwear, accessories, sportswear and resort clothing as out of scope alongside swimwear.
+The source sitemaps in the `lingerie_trends` repository are under `.agent-handoff/hope-scout/evidence/`. Import only the queue JSON. The review, exclusion and count files record the disposition of the other sitemap entries. Queue scope comes from slug evidence. Camisolas, babydolls and other lingerie-style sleepwear are included. Pajamas, shortdoll sets, standalone robes, plain sleep shirts and tees, accessories, sportswear, resort clothing and swimwear are excluded.
