@@ -119,3 +119,21 @@ test('Pour Moi stock-alert widget does not hide challenge text or unrelated chal
   document.title = 'Verify you are human';
   assert.equal((await sandbox.inspectTakeoverPage(config)).kind, 'challenge');
 });
+
+for (const row of rows) test(`${row.site} applies lingerie-style sleepwear scope`, () => {
+  const {config} = loadFixture(row);
+  const category = 'Nightwear / Sleepwear';
+  for (const name of [
+    'Lace Babydoll', 'Satin Chemise', 'Silk Slip', 'Mesh Nightgown', 'Lace Night Dress',
+    'Lace Négligée', 'Peignoir Robe and Chemise Set', 'Camisola de renda', 'Koszula nocna',
+    'Koszulka nocna',
+  ]) assert.equal(classifyTakeoverScope({name, category}, config).decision, 'include', name);
+  for (const name of [
+    'Pajama Set', 'Pyjamas', 'Short Pajamas', 'Shortdoll', 'Short-Doll Set',
+    'Kimono Sleeve Dressing Gown', 'Lace Robe', 'Sleep Shirt', 'Sleep Tee', 'Sleep T-Shirt',
+    'Nightshirt', 'Pijama', 'Piżama', 'Roupão', 'Koszulka', 'Bikini Slip',
+    'Matching Pajamas and Chemise Set',
+  ]) assert.equal(classifyTakeoverScope({name, category}, config).decision, 'exclude', name);
+  assert.equal(classifyTakeoverScope({name: 'Satin Set', category}, config).decision, 'exclude');
+  assert.equal(classifyTakeoverScope({name: 'Midnight Sequin Bra', category: 'Bras'}, config).decision, 'include');
+});

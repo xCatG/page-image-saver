@@ -1116,10 +1116,21 @@
   }
 
   function ukStorefrontScope(product) {
-    const text = `${product?.category || ''} ${product?.name || ''}`;
-    if (/\b(swim\w*|bikinis?|tankinis?|beach\w*|kaftans?|sarongs?|nightwear|sleepwear|pyjamas?|pajamas?|leggings|accessories|stockings?|hold[- ]ups)\b/i.test(text))
+    const text = `${product?.category || ''} ${product?.name || ''}`
+      .normalize('NFD').replace(/\p{M}/gu, '').replace(/[-‐–—]/g, ' ');
+    const peignoirSet = /\bpeignoirs?\b/i.test(text) && /\bsets?\b/i.test(text);
+    const nightshirt = /\bkoszul(?:k[ai]|a|e) nocn[ae]\b/i.test(text);
+    if (/\b(swim\w*|bikinis?|tankinis?|beach\w*|kaftans?|sarongs?|leggings|accessories|stockings?|hold ups?)\b/i.test(text) ||
+        /\b(p[ya]jamas?|pijamas?|pizamas?|short ?dolls?|dressing gowns?|(?:sleep|night) ?(?:shirts?|t ?shirts?|tees?))\b/i.test(text) ||
+        (!peignoirSet && /\b(robes?|roup(?:aos?|oes))\b/i.test(text)) ||
+        (!nightshirt && /\bkoszulk[ai]\b/i.test(text)))
       return {decision: 'exclude', reason: 'Product category or title is outside lingerie scope'};
-    const lingerie = /\b(bras?|bralettes?|briefs?|knickers?|panties|thongs?|bodies|bodysuits?|bodyshapers?|body|shapewear|basques?|bustiers?|corsets?|suspenders?|chemises?|babydolls?|brazilian|shorty)\b/i.test(text);
+    if (peignoirSet || nightshirt ||
+        /\b(baby ?dolls?|chemises?|slips?|night ?gowns?|night ?dress(?:es)?|negligees?|camisolas?)\b/i.test(text))
+      return {decision: 'include', reason: 'Lingerie-style sleepwear'};
+    if (/\b(nightwear|sleepwear)\b/i.test(text))
+      return {decision: 'exclude', reason: 'Sleepwear without a lingerie style'};
+    const lingerie = /\b(bras?|bralettes?|briefs?|knickers?|panties|thongs?|bodies|bodysuits?|bodyshapers?|body|shapewear|basques?|bustiers?|corsets?|suspenders?|brazilian|shorty)\b/i.test(text);
     return {decision: lingerie ? 'include' : 'review', reason: 'Lingerie category or product title evidence'};
   }
 
