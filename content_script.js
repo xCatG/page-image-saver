@@ -2641,6 +2641,9 @@ function captureGallery(config, mode) {
   }
 
   const hook = globalThis.PageImageSaverHelpers.siteHooks?.[config?.product?.renditionResolver];
+  if (mode === 'site' && hook?.pageGallery)
+    return hook.pageGallery(document, config.product.allImagesSelector, capturePageProduct(config));
+
   if (mode === 'site' && hook)
     return hook.gallery(
       [...Array.from(document.querySelectorAll(config.product.allImagesSelector), node => node.getAttribute('href')),
@@ -2709,7 +2712,12 @@ function captureSelectedColor(product, config = null) {
   return product.color || captureSwatchColor() || document.getElementById('capture-color')?.value.trim() || null;
 }
 
-function captureCanonicalUrl({forBinding = false} = {}) {
+function captureCanonicalUrl({forBinding = false, config = null} = {}) {
+  const hook = globalThis.PageImageSaverHelpers.siteHooks?.[config?.product?.renditionResolver];
+  if (hook?.visitedIdentity && new RegExp(config.product.pathPattern).test(window.location.pathname)) {
+    hook.productEvidence(document, window.location.href);
+    return window.location.href;
+  }
   const candidate = document.querySelector('link[rel="canonical"]')?.href;
   if (forBinding && candidate) return candidate; // Binding must reject foreign canonicals, not hide them.
   try {
@@ -2734,7 +2742,7 @@ function takeoverUnavailableChoice(expectedUrl) {
     expectedUrl, captureCanonicalUrl({forBinding: true}), alerts);
 }
 
-function assertTakeoverBinding(binding) {
+function assertTakeoverBinding(binding, config = null) {
   if (!binding) return;
   const helpers = globalThis.PageImageSaverHelpers;
   const same = helpers.sameDocumentUrl;
@@ -2746,7 +2754,7 @@ function assertTakeoverBinding(binding) {
     throw new Error(`${prefix}location ${window.location.href} vs ${expectedLocation}`);
   const goneReason = takeoverUnavailableChoice(binding.expectedUrl);
   if (goneReason) throw new Error(goneReason);
-  const canonical = captureCanonicalUrl({forBinding: true});
+  const canonical = captureCanonicalUrl({forBinding: true, config});
   const sameProduct = expected => same(canonical, expected) ||
     helpers.victoriasSecretSameProductChoice(canonical, expected);
   if (!sameProduct(binding.expectedUrl) && !sameProduct(binding.documentUrl))
@@ -2763,8 +2771,8 @@ function rescanCaptureImages() {
 }
 
 async function captureCurrentProduct({manual, scopeOverride = null, binding = null, autoPageLoad = false}) {
-  assertTakeoverBinding(binding);
   const config = await loadCaptureSiteConfig();
+  assertTakeoverBinding(binding, config);
   const mode = manual ? document.getElementById('capture-image-mode').value : 'site';
   const selectedGallery = config?.product?.lazyLoad && mode === 'selected' ? captureGallery(config, mode) : null;
   if (config?.product?.lazyLoad) {
@@ -2783,10 +2791,10 @@ async function captureCurrentProduct({manual, scopeOverride = null, binding = nu
     const product = capturePageProduct(config);
     const gallery = selectedGallery || captureGallery(config, mode);
     const swatchColor = captureSwatchColor();
-    return {color: policy === 'url' ? captureCanonicalUrl() : captureSelectedColor(product, config), gallery,
+    return {color: policy === 'url' ? captureCanonicalUrl({config}) : captureSelectedColor(product, config), gallery,
       colorConflict: !!(product.color && swatchColor && product.color !== swatchColor)};
   };
-  const url = binding?.expectedUrl || captureCanonicalUrl();
+  const url = binding?.expectedUrl || captureCanonicalUrl({config});
   const previous = previousCaptureStates.get(url);
   const transform = config?.product?.highResTransform;
   const state = await globalThis.PageImageSaverHelpers.waitForCaptureState(readState, previous,
@@ -2794,7 +2802,7 @@ async function captureCurrentProduct({manual, scopeOverride = null, binding = nu
       allowSameColorGalleryChange: manual && allowSameColorGalleryChange});
   const evidence = capturePageProductEvidence(config);
   const product = evidence.facts;
-  globalThis.PageImageSaverHelpers.siteHooks?.[config?.product?.renditionResolver]?.captureEvidence(
+  globalThis.PageImageSaverHelpers.siteHooks?.[config?.product?.renditionResolver]?.captureEvidence?.(
     evidence, state.gallery, policy);
   const color = policy === 'url' ? captureSelectedColor(product, config) : state.color;
   const identity = globalThis.PageImageSaverHelpers.captureIdentity(url, policy, color);
@@ -2805,7 +2813,7 @@ async function captureCurrentProduct({manual, scopeOverride = null, binding = nu
   const images = state.gallery.map(url => globalThis.PageImageSaverHelpers.captureImageUrls(url, transform));
   const payload = {identity, captured_at: new Date().toISOString(), scope, product,
     html: capturePageHtml(), jsonld: evidence, images};
-  assertTakeoverBinding(binding); // Guard before background image acquisition.
+  assertTakeoverBinding(binding, config); // Guard before background image acquisition.
   const result = await new Promise((resolve, reject) => chrome.runtime.sendMessage(
     {action: 'captureProductLocal', payload, runBinding: binding, autoPageLoad}, response => {
       if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
@@ -2923,8 +2931,15 @@ function takeoverCategory() {
 
 async function inspectTakeoverPage(config, mode = 'capture', expect = null, challengeOnly = false) {
   const challengeText = `${document.title} ${document.body?.innerText?.slice(0, 2000) || ''}`;
+  const hook = globalThis.PageImageSaverHelpers.siteHooks?.[config.product?.renditionResolver];
+  const widget = !challengeOnly && new RegExp(config.product?.pathPattern || '^$').test(window.location.pathname)
+    ? hook?.nonChallengeWidget : null;
+  const markerSelector = 'iframe[src*="captcha"], .g-recaptcha, [data-sitekey]';
+  const hasChallengeMarker = widget
+    ? Array.from(document.querySelectorAll(markerSelector)).some(node => !node.matches(widget))
+    : document.querySelector(markerSelector);
   if (/verify you are human|unusual traffic|access denied|captcha|bot challenge/i.test(challengeText) ||
-      document.querySelector('iframe[src*="captcha"], .g-recaptcha, [data-sitekey]')) {
+      hasChallengeMarker) {
     return {kind: 'challenge', url: window.location.href};
   }
   // HTTP error documents carry no trustworthy product evidence; inspect only for a challenge.
@@ -3148,8 +3163,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     sendResponse({success: true, documentId: takeoverDocumentId, url: window.location.href});
     return false;
   } else if (message.action === 'takeoverCapture') {
-    try { assertTakeoverBinding(message.binding); }
-    catch (error) { sendResponse({success: false, error: error.message}); return false; }
     captureCurrentProduct({manual: false, scopeOverride: message.scope,
       binding: message.binding})
       .then(result => sendResponse({success: true, result}))

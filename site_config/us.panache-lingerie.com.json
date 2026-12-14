@@ -1,0 +1,17 @@
+{
+  "domain": "us.panache-lingerie.com",
+  "platform": "panache-bigcommerce",
+  "locale": "en-US",
+  "market": "us",
+  "currency": "USD",
+  "colorVariantStrategy": "separate-url",
+  "listing": {"enabled": false, "reason": "Import the fixed queue from the BigCommerce product sitemap."},
+  "takeover": {"intervalMs": 12000},
+  "product": {
+    "pathPattern": "^/shop/product/[a-z0-9-]+/?$",
+    "pageSelector": "button[aria-label$=' in full screen']",
+    "allImagesSelector": "button[aria-label$=' in full screen'] picture img",
+    "renditionResolver": "panache-bigcommerce",
+    "lazyLoad": false
+  }
+}

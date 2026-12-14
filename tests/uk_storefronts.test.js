@@ -1,0 +1,139 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const path = require('node:path');
+const helpers = require('../extension_helpers');
+const {classifyTakeoverScope} = require('../takeover_runner');
+const rows = require('./fixtures/uk-storefronts-expected.json');
+const source = fs.readFileSync(require.resolve('../content_script.js'), 'utf8');
+
+function loadFixture(row) {
+  const config = require(`../site_config/${row.site}.json`);
+  const html = fs.readFileSync(path.join(__dirname, 'fixtures', row.file), 'utf8');
+  const attrs = tag => Object.fromEntries([...tag.matchAll(/([\w-]+)="([^"]*)"/g)]
+    .map(([, key, value]) => [key, value.replaceAll('&amp;', '&')]));
+  const node = tag => {
+    const fields = attrs(tag);
+    return {getAttribute: key => fields[key], href: fields.href && new URL(fields.href, row.url).href};
+  };
+  const galleryTags = row.site.startsWith('www.')
+    ? html.match(/<img id="image_[^>]+>/g)
+    : [...html.matchAll(/<button aria-label="[^"]+ in full screen"><picture>(<img[^>]+>)/g)].map(m => m[1]);
+  const gallery = galleryTags.map(node);
+  const script = {textContent: html.match(/<script type="application\/ld\+json">([\s\S]+?)<\/script>/)[1]};
+  const fields = {
+    'link[rel="canonical"]': node(html.match(/<link[^>]+rel="canonical"[^>]*>/)[0]),
+    [config.product.pageSelector]: gallery[0]
+  };
+  const alternate = html.match(/<link[^>]+hreflang="en-US"[^>]*>/);
+  if (alternate) fields['link[rel="alternate"][hreflang="en-US"]'] = node(alternate[0]);
+  const active = html.match(/<a[^>]+router-link-exact-active[^>]*>/);
+  if (active) fields['a.swatch.router-link-exact-active[aria-label]'] = node(active[0]);
+  const stockWidget = html.match(/<div class="notify-panel-captcha" data-sitekey="fixture">/);
+  const markers = stockWidget ? [{matches: selector =>
+    selector === '.notify-panel-form .notify-panel-captcha[data-sitekey]'}] : [];
+  const document = {
+    title: row.product.name, body: {innerText: row.product.name},
+    querySelector: selector => fields[selector] || null,
+    querySelectorAll: selector => ({
+      'script[type="application/ld+json"]': [script],
+      'iframe[src*="captcha"], .g-recaptcha, [data-sitekey]': markers,
+      [config.product.allImagesSelector]: gallery
+    })[selector] || []
+  };
+  const state = {payload: null};
+  const sandbox = {
+    URL, document, window: {location: new URL(row.url)}, takeoverDocumentId: 'saved-page',
+    loadCaptureSiteConfig: async () => config, previousCaptureStates: new Map(),
+    PageImageSaverHelpers: {...helpers, waitForCaptureState: async read => read(),
+      waitForAutoCaptureReady: async read => read()},
+    chrome: {runtime: {sendMessage: ({payload}, callback) => {
+      state.payload = payload;
+      callback({success: true, result: {identity: payload.identity}});
+    }}}
+  };
+  vm.runInNewContext(source.slice(source.indexOf('function captureJsonLd('),
+    source.indexOf('function takeoverRequest(')), sandbox);
+  vm.runInNewContext(source.slice(source.indexOf('function takeoverCategory('),
+    source.indexOf('// A site must be explicitly enabled')), sandbox);
+  sandbox.capturePageHtml = () => html;
+  const binding = {documentId: 'saved-page', expectedUrl: row.url};
+  return {config, sandbox, document, state, binding, gallery, fields, script, markers};
+}
+
+for (const row of rows) test(`${row.site} inspects and captures the saved variant with the exact gallery`, async () => {
+  const {config, sandbox, state, binding} = loadFixture(row);
+  const scope = classifyTakeoverScope(row.product, config);
+  assert.equal(scope.decision, 'include');
+  const preview = await sandbox.inspectTakeoverPage(config, 'capture', 'product');
+  assert.equal(preview.kind, 'product');
+  assert.equal(preview.imageCount, row.images.length);
+  await sandbox.captureCurrentProduct({manual: false, binding, scopeOverride: scope});
+  assert.deepEqual(state.payload.identity, {
+    domain: row.site, product_url: row.url, color_key: 'url', selected_color: row.product.color
+  });
+  assert.deepEqual(state.payload.product, row.product);
+  assert.deepEqual(Array.from(state.payload.images, image => image.original_url), row.images);
+  await sandbox.captureCurrentProduct({manual: false});
+  assert.equal(state.payload.identity.product_url, row.url);
+  assert.equal(classifyTakeoverScope({name: 'Swim Bikini Bra', category: 'Lingerie'}, config).decision, 'exclude');
+});
+
+test('Pour Moi keeps zoom originals and ignores duplicates, logo and another style identity', async () => {
+  const row = rows[0];
+  const {config, sandbox, binding, gallery} = loadFixture(row);
+  gallery.push(gallery[0], {getAttribute: () => row.images[0].replace('/large/', '/standard/')},
+    {getAttribute: () => 'https://assets.pourmoiclothing.com/logo.png'});
+  assert.deepEqual(sandbox.captureGallery(config, 'site'), row.images);
+  sandbox.window.location = new URL(row.url.replace('95494', '99353'));
+  binding.expectedUrl = sandbox.window.location.href;
+  await assert.rejects(sandbox.captureCurrentProduct({manual: false, binding}), /differs from the visited style/);
+});
+
+test('Panache ignores other SKU images and a stale colour page cannot capture as the visited URL', async () => {
+  const row = rows[1];
+  const {config, sandbox, fields, gallery, binding} = loadFixture(row);
+  const src = gallery[0].getAttribute('src');
+  gallery.push(gallery[0], {getAttribute: () => src.replace('10921_A06', '10921_A63')},
+    {getAttribute: () => src.replace('1600x2127', '375x500')});
+  assert.deepEqual(sandbox.captureGallery(config, 'site'), row.images);
+  fields['a.swatch.router-link-exact-active[aria-label]'].href = row.url.replace('wildflower', 'mocha-animal');
+  await assert.rejects(sandbox.captureCurrentProduct({manual: false, binding}), /conflicting selected colour/);
+  delete fields['a.swatch.router-link-exact-active[aria-label]'];
+  assert.equal(sandbox.capturePageProduct(config).color, 'Wildflower');
+  sandbox.window.location = new URL(row.url.replace('wildflower', 'mocha-animal'));
+  binding.expectedUrl = sandbox.window.location.href;
+  await assert.rejects(sandbox.captureCurrentProduct({manual: false, binding}), /US alternate differs/);
+});
+
+test('Pour Moi stock-alert widget does not hide challenge text or unrelated challenge markers', async () => {
+  const {config, sandbox, document, markers} = loadFixture(rows[0]);
+  const markerSelector = 'iframe[src*="captcha"], .g-recaptcha, [data-sitekey]';
+  document.querySelector = selector => selector === markerSelector ? markers[0] : null;
+  const errorPage = await sandbox.inspectTakeoverPage(config, 'capture', 'product', true);
+  assert.equal(errorPage.kind, 'challenge');
+  markers.push({matches: () => false});
+  assert.equal((await sandbox.inspectTakeoverPage(config)).kind, 'challenge');
+  markers.pop();
+  document.title = 'Verify you are human';
+  assert.equal((await sandbox.inspectTakeoverPage(config)).kind, 'challenge');
+});
+
+for (const row of rows) test(`${row.site} applies lingerie-style sleepwear scope`, () => {
+  const {config} = loadFixture(row);
+  const category = 'Nightwear / Sleepwear';
+  for (const name of [
+    'Lace Babydoll', 'Satin Chemise', 'Silk Slip', 'Mesh Nightgown', 'Lace Night Dress',
+    'Lace Négligée', 'Peignoir Robe and Chemise Set', 'Camisola de renda', 'Koszula nocna',
+    'Koszulka nocna',
+  ]) assert.equal(classifyTakeoverScope({name, category}, config).decision, 'include', name);
+  for (const name of [
+    'Pajama Set', 'Pyjamas', 'Short Pajamas', 'Shortdoll', 'Short-Doll Set',
+    'Kimono Sleeve Dressing Gown', 'Lace Robe', 'Sleep Shirt', 'Sleep Tee', 'Sleep T-Shirt',
+    'Nightshirt', 'Pijama', 'Piżama', 'Roupão', 'Koszulka', 'Bikini Slip',
+    'Matching Pajamas and Chemise Set',
+  ]) assert.equal(classifyTakeoverScope({name, category}, config).decision, 'exclude', name);
+  assert.equal(classifyTakeoverScope({name: 'Satin Set', category}, config).decision, 'exclude');
+  assert.equal(classifyTakeoverScope({name: 'Midnight Sequin Bra', category: 'Bras'}, config).decision, 'include');
+});

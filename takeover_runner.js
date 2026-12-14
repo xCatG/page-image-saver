@@ -575,7 +575,8 @@
         }
         const scope = classifyTakeoverScope(page.product, run.config);
         item.scope = scope;
-        if (scope.decision === 'exclude' && run.mode !== 'capture-discovery') {
+        const skipExcluded = siteHooks?.[run.config.product?.renditionResolver]?.skipExcluded;
+        if (scope.decision === 'exclude' && (run.mode !== 'capture-discovery' || skipExcluded)) {
           item.status = 'excluded'; item.reason = scope.reason;
         } else {
           try {
