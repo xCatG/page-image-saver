@@ -1,0 +1,49 @@
+# Headed catalog take-over on Linux
+
+Use a running Linux graphical session or WSLg. Install Playwright's Chromium once with
+`uv run --with playwright playwright install chromium`. Run from a checkout that
+includes the runner and the packaged config for the target site.
+
+```bash
+uv run --with playwright python scripts/headed_takeover.py \
+  --extension "$PWD" \
+  --queue /path/to/discovery.json \
+  --max-products 2 \
+  --receiver-url http://receiver.local:8765 \
+  --token-file /path/to/private/receiver-token \
+  --status-file /path/to/run/status \
+  --log-file /path/to/run/progress.jsonl
+```
+
+The profile defaults to `~/.cache/page-image-saver/takeover-profile`. For a
+separate run, pass `--profile /path/to/dedicated-profile` with a fresh directory
+or one initialized by this runner. Keep the profile private because it stores
+the receiver settings. Use `--token-env PIS_RECEIVER_TOKEN` to read an exported
+variable by name.
+
+The extension validates the panel's `page-image-saver-discovery/v1` format and
+deduplicates products in input order. `--max-products` caps the fixed queue after
+deduplication. Omit the cap for the full queue. Use `--listing-seeds /path/to/seeds.json`
+in place of `--queue` for a `page-image-saver-listing-seeds/v1` file. The extension
+checks all listing seeds and their pagination before preparing the capture queue.
+For seed inputs, the pilot cap applies to products after discovery finishes.
+The extension controls navigation pacing.
+
+The status file shows the latest line. The JSONL log appends phase, extension
+status and counts when progress changes. During discovery, the denominator is
+the number of listing pages known so far. Keep a separate status and log pair
+for each invocation you want to track independently.
+
+- Exit 0 writes `DONE` with receiver-confirmed captures, verified skips, gone
+  products and exclusions.
+- Exit 3 writes `PAUSED` with the extension's reason. Inspect it before taking
+  any further action. Reopening a profile with a saved pause reports that pause.
+- Exit 1 writes `ERROR` for setup failures, interrupted runs, incomplete
+  discovery or captures that finish with gaps. If interrupted mid-run, keep
+  that profile for inspection and use a fresh dedicated profile when ready to
+  start a new run.
+
+Run the offline headed browser tests from the extension checkout with
+`uv run --offline --with playwright python tests/headed_takeover_browser.py -v`.
+The tests route storefront pages and images to fixtures and publish to a loopback
+receiver stub.

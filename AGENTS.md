@@ -4,6 +4,10 @@ Chrome MV3 extension, no build step. Architecture and loading: `CLAUDE.md`. Test
 The manifest public key fixes the unpacked ID; the private packing key is stored only at `~/.config/page-image-saver/extension-key.pem` (mode 600), is not needed for unpacked loading, and must never be committed.
 It feeds the local `lingerie_trends` catalog archive (~/src/lingerie_trends); see that repo's AGENTS.md.
 
+For the headed Linux runner, see [the take-over recipe](docs/headed-takeover.md).
+Run its loopback-only browser tests with
+`uv run --offline --with playwright python tests/headed_takeover_browser.py -v` from a graphical session.
+
 ## Catalog collection: settled policy
 
 This is a single-user, personal research tool. Saving public product pages and product images from
