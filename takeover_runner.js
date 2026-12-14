@@ -510,9 +510,11 @@
         let found;
         try { found = [...new Set(page.products.map(link => canonical(link, run.domain)))]; }
         catch (_) { return interrupt(run, 'paused', `listing structure mismatch at ${url}`); }
-        if (!found.length && !run.listings.visited.length)
-          return interrupt(run, 'paused', `product-link selector found no products on first listing: ${url}`);
-        if (!found.length) return interrupt(run, 'discovery_incomplete', `listing structure mismatch at ${url}`);
+        if (!found.length && page.filteredEmpty !== true) {
+          if (!run.listings.visited.length)
+            return interrupt(run, 'paused', `product-link selector found no products on first listing: ${url}`);
+          return interrupt(run, 'discovery_incomplete', `listing structure mismatch at ${url}`);
+        }
         const known = new Set(run.products.map(row => row.url));
         const newProducts = found.filter(url => !known.has(url));
         if (run.listings.visited.length >= MAX_LISTINGS || known.size + newProducts.length > MAX_PRODUCTS)

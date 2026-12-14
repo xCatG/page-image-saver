@@ -1194,3 +1194,30 @@ test('v1 capture export omits internal recovery metadata without mutating saved 
       gone:0,failed:0,pending:0,exportedUnverified:0}});
   assert.deepEqual(run,saved);
 });
+
+test('a scoped-empty listing can finish a seed after a verified pager check', async () => {
+  const firstPage = {kind: 'listing', url: first, products: [bra], next: null,
+    end: {type: 'page-count', current: 1, total: 1}};
+  const emptyPage = {...firstPage, url: second, products: [], filteredEmpty: true};
+  for (const [page, status] of [
+    [emptyPage, 'complete'],
+    [{...emptyPage, filteredEmpty: false}, 'discovery_incomplete'],
+    [{...emptyPage, end: null}, 'discovery_incomplete']
+  ]) {
+    const run = rig({[first]: firstPage, [second]: page});
+    await run.runner().importDiscovery(site, [seedSource([first, second])]);
+    await run.runner().start();
+    for (let i = 0; i < 3; i++) {
+      await run.runner().tick();
+      run.advance(12000);
+    }
+    assert.equal(run.memory.run.status, status);
+    assert.deepEqual(run.visits, [first, second]);
+    if (status === 'complete') {
+      const report = exportTakeoverReport(run.memory.run);
+      assert.deepEqual(report.totals, {listing_pages: 2, product_urls: 1});
+      assert.deepEqual(report.listings[1].products, []);
+      assert.equal(report.listings[1].end_check.passed, true);
+    }
+  }
+});

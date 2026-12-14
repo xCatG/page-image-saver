@@ -29,7 +29,7 @@ test('Brazilian queues and take-over keep lingerie-style sleepwear', () => {
       'camisola-alcas-finas-em-microfibra-e-love-stories-pijama-vermelho-cherry-00l11550',
       'baby-doll-alcas-finas-em-cetim-com-renda-love-stories-glow-pink-volupia-0lcs1870',
       'kit-camisola-e-robe-cetim-bella-luna-preto-con-35-05-0131-316',
-      'Lace chemise', 'Satin slip', 'Nightgown', 'Nightdress', 'Négligée', 'Peignoir set',
+      'Lace Gown', 'Lace chemise', 'Satin slip', 'Nightgown', 'Nightdress', 'Négligée', 'Peignoir set',
     ]],
     ['exclude', [
       'pijama-longo-em-viscose-dreams-preto-com-poa-off-white-00mcl010',
@@ -49,4 +49,11 @@ test('Brazilian queues and take-over keep lingerie-style sleepwear', () => {
       }
     }
   }
+});
+
+test('Brazilian scope recognizes garter belts in accessory categories and excludes hosiery', () => {
+  for (const name of ['Cinta Liga em Renda Cherry', 'Cinta Liga At Night', 'Lace Garter Belt', 'Lace Suspender Belt'])
+    assert.equal(vtexBrScope({name, category: 'Acessórios'}).category, 'garter belts', name);
+  for (const name of ['Liga de Perna Avulsa', 'Meia-Calça', 'Lace Stockings', 'Opaque Tights'])
+    assert.equal(vtexBrScope({name, category: 'Lingerie'}).decision, 'exclude', name);
 });

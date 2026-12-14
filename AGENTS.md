@@ -35,6 +35,13 @@ The technical boundaries are fixed and are the only ones:
   outside the task's scope. Note them for a follow-up instead.
 - Don't push or open PRs unless asked. Commit on a feature branch in a worktree.
 
+## Ewa Michalak listing discovery
+
+The four supported English category seeds use validated IdoSell grid and
+`counter` pager evidence. Run `python tests/ewa_listing_browser.py -v` with
+cached Playwright Chromium for the offline listing fixtures. See the
+[Ewa Michalak recipe](docs/sites/www.ewa-michalak.pl.md).
+
 ## Brazilian VTEX queues
 
 HOPE and Loungerie use fixed, colour-specific `/<slug>/p` queues built with

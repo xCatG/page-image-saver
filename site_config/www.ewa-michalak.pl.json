@@ -6,8 +6,15 @@
   "currency": "EUR",
   "colorVariantStrategy": "separate-url",
   "listing": {
-    "enabled": false,
-    "reason": "Save an English listing with product cards and pagination before configuring discovery."
+    "inspector": "ewa-listing",
+    "productLinkSelector": "#search .product[data-product_id][data-product_page] a.product__name[href]",
+    "pagination": {
+      "type": "numbered",
+      "nextSelector": "#paging_setting_bottom .pagination__element.--next:not(.--disabled) a.pagination__link[href]"
+    },
+    "endCheck": {
+      "type": "page-count"
+    }
   },
   "product": {
     "pathPattern": "^/product-eng-[0-9]+-[^/]+\\.html$",

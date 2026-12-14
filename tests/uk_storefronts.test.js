@@ -124,6 +124,7 @@ for (const row of rows) test(`${row.site} applies lingerie-style sleepwear scope
   const {config} = loadFixture(row);
   const category = 'Nightwear / Sleepwear';
   for (const name of [
+    'For Your Eyes Only Lace Gown', 'Dusk Satin and Lace Kimono Sleeve Gown',
     'Lace Babydoll', 'Satin Chemise', 'Silk Slip', 'Mesh Nightgown', 'Lace Night Dress',
     'Lace Négligée', 'Peignoir Robe and Chemise Set', 'Camisola de renda', 'Koszula nocna',
     'Koszulka nocna',
@@ -135,5 +136,9 @@ for (const row of rows) test(`${row.site} applies lingerie-style sleepwear scope
     'Matching Pajamas and Chemise Set',
   ]) assert.equal(classifyTakeoverScope({name, category}, config).decision, 'exclude', name);
   assert.equal(classifyTakeoverScope({name: 'Satin Set', category}, config).decision, 'exclude');
+  for (const name of ['India Lace Suspender', 'Lace Garter Belt', 'Lace Suspender Belt'])
+    assert.equal(classifyTakeoverScope({name, category: 'Accessories'}, config).decision, 'include', name);
+  for (const name of ['Lace Stockings', 'Opaque Tights', 'Sheer Hold-Ups'])
+    assert.equal(classifyTakeoverScope({name, category: 'Accessories'}, config).decision, 'exclude', name);
   assert.equal(classifyTakeoverScope({name: 'Midnight Sequin Bra', category: 'Bras'}, config).decision, 'include');
 });
