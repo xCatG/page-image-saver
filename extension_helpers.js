@@ -444,6 +444,166 @@
     return completion;
   }
 
+  const SETTINGS_KEY = 'imageUploaderSettings';
+  const CREDENTIALS_KEY = 'imageUploaderCredentials';
+  const CREDENTIAL_COMMIT = 'credentialCommit';
+  const DEFAULT_SETTINGS = {
+    useS3: true,
+    s3: {region: '', bucketName: '', folderPath: 'web-images/', makePublic: false},
+    r2: {accountId: '', bucketName: '', folderPath: 'web-images/', useApiToken: false, makePublic: false},
+    local: {enabled: false, subfolderPerDomain: false, saveJson: false, baseFolder: 'PageImageSaver'},
+    receiver: {enabled: false, url: ''},
+    retry: {enabled: true, maxRetries: 3, showNotification: true},
+    preserveFilenames: true, addMetadata: true, useDomainFolders: true,
+    maxConcurrentUploads: 3, minFileSize: 5 * 1024, progressUpdateInterval: 5
+  };
+  const CREDENTIAL_FIELDS = {
+    s3: ['accessKeyId', 'secretAccessKey'],
+    r2: ['accessKeyId', 'secretAccessKey', 'apiToken'],
+    receiver: ['token']
+  };
+
+  function normalizePreferences(input, defaults = DEFAULT_SETTINGS) {
+    return Object.fromEntries(Object.entries(defaults).map(([key, fallback]) => {
+      const value = input?.[key];
+      if (typeof fallback === 'object') return [key, normalizePreferences(value, fallback)];
+      const valid = typeof value === typeof fallback &&
+        (typeof fallback !== 'number' || (Number.isSafeInteger(value) &&
+          value >= (['minFileSize', 'maxRetries'].includes(key) ? 0 : 1)));
+      return [key, valid ? value : fallback];
+    }));
+  }
+
+  function splitSettings(input) {
+    const preferences = normalizePreferences(input);
+    const receiverUrl = preferences.receiver.url.trim();
+    // Keep invalid addresses (which may embed credentials) on this device.
+    preferences.receiver.url = validateReceiverSettings({enabled: true, url: receiverUrl}).url
+      ? '' : receiverUrl;
+    const credentials = {};
+    for (const [group, fields] of Object.entries(CREDENTIAL_FIELDS)) {
+      if (!fields.some(field => Object.hasOwn(input?.[group] || {}, field)) &&
+          !(group === 'receiver' && receiverUrl !== preferences.receiver.url)) continue;
+      credentials[group] = Object.fromEntries(fields.map(field => [
+        field, typeof input?.[group]?.[field] === 'string' ? input[group][field] : ''
+      ]));
+      if (group === 'receiver') credentials.receiver.url = receiverUrl;
+    }
+    return {preferences, credentials};
+  }
+
+  function combineSettings(preferences, credentials = {}) {
+    const settings = normalizePreferences(preferences);
+    for (const [group, fields] of Object.entries(CREDENTIAL_FIELDS)) {
+      let stored = credentials[group];
+      if (group === 'receiver' && stored) {
+        const boundUrl = splitSettings({receiver: {url: stored.url}}).preferences.receiver.url;
+        if (boundUrl === settings.receiver.url) settings.receiver.url = stored.url;
+        else stored = undefined;
+      }
+      for (const field of fields) {
+        settings[group][field] = typeof stored?.[field] === 'string' ? stored[field] : '';
+      }
+    }
+    return settings;
+  }
+
+  function settingsStorage(chromeApi, area, method, value) {
+    return new Promise((resolve, reject) => {
+      try {
+        chromeApi.storage[area][method](value, result => {
+          if (chromeApi.runtime.lastError) reject(new Error(`Settings storage unavailable (${area} ${method}).`));
+          else resolve(result);
+        });
+      } catch (_) {
+        reject(new Error(`Settings storage unavailable (${area} ${method}).`));
+      }
+    });
+  }
+
+  function createSettingsStore(chromeApi) {
+    let tail = Promise.resolve();
+    const serialize = operation => {
+      const result = tail.then(operation);
+      tail = result.catch(() => {});
+      return result;
+    };
+    const sync = (method, value) => settingsStorage(chromeApi, 'sync', method, value);
+    const local = (method, value) => settingsStorage(chromeApi, 'local', method, value);
+    const getSync = async () => (await sync('get', SETTINGS_KEY))[SETTINGS_KEY];
+    const setSync = (preferences, commit) => sync('set', {
+      [SETTINGS_KEY]: {...preferences, ...(commit ? {[CREDENTIAL_COMMIT]: commit} : {})}
+    });
+    const setLocal = record => local('set', {[CREDENTIALS_KEY]: record});
+    const same = (first, second) => JSON.stringify(first) === JSON.stringify(second);
+
+    async function finalize(credentials) {
+      try {
+        await setLocal({credentials});
+      } catch (_) {
+        // The committed credentials are still available in the staged record.
+      }
+    }
+
+    async function read() {
+      const [raw, localResult] = await Promise.all([getSync(), local('get', CREDENTIALS_KEY)]);
+      const {preferences, credentials: legacy} = splitSettings(raw);
+      const record = localResult[CREDENTIALS_KEY] || {};
+      let commit = raw?.[CREDENTIAL_COMMIT];
+      const committed = typeof commit === 'string' && record.pending?.id === commit;
+      let credentials = (committed ? record.pending.credentials : record.credentials) || {};
+
+      if (Object.keys(legacy).length) {
+        // Only committed local groups take precedence. If Sync changed during
+        // staging, the next read ignores the uncommitted snapshot.
+        const merged = {...legacy, ...credentials};
+        const changed = !same(merged, credentials);
+        if (changed) {
+          commit = crypto.randomUUID();
+          await setLocal({credentials, pending: {id: commit, credentials: merged}});
+        }
+        if (!same(raw, await getSync())) return read();
+        await setSync(preferences, commit);
+        credentials = merged;
+        if (changed || committed) await finalize(credentials);
+      } else if (committed) {
+        await finalize(credentials);
+      }
+      return {preferences, credentials, commit};
+    }
+
+    return {
+      read: () => serialize(async () => {
+        const state = await read();
+        return combineSettings(state.preferences, state.credentials);
+      }),
+      update: transform => serialize(async () => {
+        const previous = await read();
+        const current = combineSettings(previous.preferences, previous.credentials);
+        const updated = transform(current);
+        const {preferences, credentials: submitted} = splitSettings(updated);
+        const credentials = {...previous.credentials};
+        for (const [group, values] of Object.entries(submitted)) {
+          if (!same(current[group], updated[group])) credentials[group] = values;
+        }
+        const credentialsChanged = !same(previous.credentials, credentials);
+        if (same(previous.preferences, preferences)) {
+          if (credentialsChanged) await setLocal({credentials});
+        } else if (!credentialsChanged) {
+          await setSync(preferences, previous.commit);
+        } else {
+          // Stage credentials first. A failed sync write leaves the prior
+          // credential set active, even after a service-worker restart.
+          const id = crypto.randomUUID();
+          await setLocal({credentials: previous.credentials, pending: {id, credentials}});
+          await setSync(preferences, id);
+          await finalize(credentials);
+        }
+        return combineSettings(preferences, credentials);
+      })
+    };
+  }
+
   function validateReceiverSettings(settings) {
     if (settings?.enabled !== true) return {};
     const errors = {};
@@ -1873,6 +2033,10 @@
     buildCaptureCompletion,
     exportProductCapture,
     captureWithReceiver,
+    SETTINGS_KEY,
+    CREDENTIALS_KEY,
+    createSettingsStore,
+    settingsStorage,
     validateReceiverSettings,
     testReceiverConnection,
     captureResultMessage,

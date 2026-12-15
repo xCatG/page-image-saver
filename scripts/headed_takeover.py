@@ -153,18 +153,7 @@ def request(page, action, **fields):
 
 
 def save_receiver(page, url, token):
-    errors = page.evaluate(
-        """async receiver => {
-          const errors = PageImageSaverHelpers.validateReceiverSettings(receiver);
-          if (Object.keys(errors).length) return errors;
-          const {imageUploaderSettings} = await chrome.storage.sync.get('imageUploaderSettings');
-          await chrome.storage.sync.set({imageUploaderSettings: {...imageUploaderSettings, receiver}});
-          return {};
-        }""",
-        {"enabled": True, "url": url.strip(), "token": token},
-    )
-    if errors:
-        raise RunError(" ".join(errors.values()))
+    request(page, "saveReceiverSettings", receiver={"enabled": True, "url": url.strip(), "token": token})
 
 
 def monitor(page, reply, progress):

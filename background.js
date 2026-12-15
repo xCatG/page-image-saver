@@ -157,11 +157,27 @@ const takeoverIo = {
   verify: async identity => {
     await requireSettingsReady();
     if (CONFIG.receiver?.enabled !== true) throw new Error('local receiver is unavailable for verification');
-    return globalThis.PageImageSaverHelpers.captureWithReceiver({identity}, CONFIG.receiver,
+    const receiver = requireReceiverCredentials(CONFIG.receiver);
+    return globalThis.PageImageSaverHelpers.captureWithReceiver({identity}, receiver,
       {fetch: (...args) => fetch(...args), verifyOnly: true});
   }
 };
 const takeoverRunner = globalThis.PageImageSaverTakeover.createTakeoverRunner(takeoverIo);
+
+function requireReceiverCredentials(receiver) {
+  const errors = globalThis.PageImageSaverHelpers.validateReceiverSettings(receiver);
+  if (errors.token) throw new Error('Enter a valid receiver token in extension settings on this device.');
+  if (errors.url) throw new Error(errors.url);
+  return receiver;
+}
+
+function checkTakeoverReceiver(mode, receiver) {
+  if (mode === 'discovery') return;
+  if (receiver?.enabled === true) requireReceiverCredentials(receiver);
+  else if (mode !== 'capture-discovery')
+    throw new Error('Configure the local receiver before Take over; verified skips require it.');
+}
+
 let takeoverRecovery;
 function recoverTakeover() {
   if (!takeoverRecovery) takeoverRecovery = requireSettingsReady().then(() => takeoverRunner.recover?.())
@@ -201,6 +217,32 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
   if (info.status === 'loading') clearFeedForTab(tabId);
 });
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (['getUploaderSettings', 'saveUploaderSettings', 'saveReceiverSettings'].includes(message.action)) {
+    if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('settings.html')) return false;
+    const handle = async () => {
+      if (message.action === 'getUploaderSettings') return getCurrentSettings();
+      try {
+        const settings = await settingsStore.update(current => {
+          if (message.action === 'saveUploaderSettings' &&
+              JSON.stringify(message.previous) !== JSON.stringify(current)) {
+            throw new Error('Settings changed. Reload the settings page and try again.');
+          }
+          const updated = message.action === 'saveReceiverSettings'
+            ? {...current, receiver: message.receiver} : message.settings;
+          if (typeof updated?.receiver?.enabled !== 'boolean') throw new Error('Invalid storage settings.');
+          const errors = settingsHelpers.validateReceiverSettings(updated.receiver);
+          if (Object.keys(errors).length) throw new Error(Object.values(errors).join(' '));
+          return updated;
+        });
+        return message.action === 'saveUploaderSettings' ? settings : undefined;
+      } finally {
+        invalidateSettings();
+      }
+    };
+    handle().then(settings => sendResponse({success: true, settings}),
+      error => sendResponse({success: false, error: error.message}));
+    return true;
+  }
   // Probe unsaved options in the same worker context as real captures.
   if (message.action === 'testReceiverConnection') {
     if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('settings.html')) return false;
@@ -288,6 +330,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.action === 'takeoverStop') return takeoverRunner.stop();
     if (message.action === 'takeoverResume') {
       await requireSettingsReady();
+      const paused = await takeoverRunner.read();
+      if (paused?.status === 'paused') checkTakeoverReceiver(paused.mode, CONFIG.receiver);
       const run = await takeoverRunner.resume();
       void tickAfterSettingsReady().catch(console.error);
       return run;
@@ -296,9 +340,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const preview = await takeoverRunner.read();
     if (message.mode && message.mode !== (preview?.mode || 'capture'))
       throw new Error('Please preview the selected mode before Take over.');
-    if (!['discovery', 'capture-discovery'].includes(preview?.mode) && CONFIG.receiver?.enabled !== true) {
-      throw new Error('Configure the local receiver before Take over; verified skips require it.');
-    }
+    checkTakeoverReceiver(preview?.mode, CONFIG.receiver);
     const run = await takeoverRunner.start();
     void tickAfterSettingsReady().catch(console.error);
     return run;
@@ -360,8 +402,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (CONFIG.receiver?.enabled !== true && (await takeoverIo.read())?.mode !== 'capture-discovery')
         throw new Error('take-over receiver is not configured');
     }
-    return CONFIG.receiver?.enabled === true
-      ? helpers.captureWithReceiver(message.payload, CONFIG.receiver, {
+    const receiver = CONFIG.receiver;
+    return receiver?.enabled === true
+      ? helpers.captureWithReceiver(message.payload, requireReceiverCredentials(receiver), {
         fetch: async (...args) => { await assertCaptureAuthority(); return fetch(...args); },
         fetchImage, download
       })
@@ -454,92 +497,49 @@ chrome.webRequest.onCompleted.addListener((details) => {
   urls: ["<all_urls>"]
 }, ['responseHeaders']);
 
-// Default configuration (will be overridden by user settings)
+const settingsHelpers = globalThis.PageImageSaverHelpers;
+const settingsStore = settingsHelpers.createSettingsStore(chrome);
+let CONFIG;
+let settingsReady;
+let settingsGeneration = 0;
 
-
-const DEFAULT_CONFIG = {
-  // Set to true to use S3, false to use R2
-  useS3: true,
-  
-  // For S3 configuration
-  s3: {
-    region: '',
-    bucketName: '',
-    folderPath: 'web-images/',
-    accessKeyId: '',
-    secretAccessKey: '',
-    makePublic: false
-  },
-  
-  // For R2 configuration
-  r2: {
-    accountId: '',
-    bucketName: '',
-    folderPath: 'web-images/',
-    useApiToken: false,
-    accessKeyId: '',
-    secretAccessKey: '',
-    apiToken: '',
-    makePublic: false
-  },
-  
-  // Local download settings - disabled by default
-  local: {
-    enabled: false,
-    subfolderPerDomain: false,
-    saveJson: false,
-    baseFolder: 'PageImageSaver'
-  },
-  
-  // Retry settings
-  retry: {
-    enabled: true,
-    maxRetries: 3,
-    showNotification: true
-  },
-  
-  // General settings
-  preserveFilenames: true, // Try to preserve original filenames when possible
-  addMetadata: true, // Add metadata about the source page
-  maxConcurrentUploads: 10, // Process more images in parallel (was 3)
-  minFileSize: 5 * 1024, // Minimum file size in bytes (5KB default)
-  useDomainFolders: true, // Organize images by domain in subfolders
-  progressUpdateInterval: 5 // How many images to process before sending progress update
-};
-
-// Store the current configuration (will be loaded from storage)
-let CONFIG = { ...DEFAULT_CONFIG };
-
-// Receiver decisions must wait for the initial settings read. A storage error
-// settles the gate and leaves persisted capture evidence untouched.
-let settingsLoadError = null;
-let settingsChanged = false;
-const settingsReady = new Promise(resolve => {
-  chrome.storage.sync.get('imageUploaderSettings', result => {
-    if (chrome.runtime.lastError && !settingsChanged) {
-      settingsLoadError = new Error(chrome.runtime.lastError.message || 'settings unavailable');
-    } else if (!settingsChanged && result?.imageUploaderSettings) {
-      CONFIG = result.imageUploaderSettings;
-      console.log('Settings loaded from storage');
-    } else if (!settingsChanged) {
-      console.log('No saved settings found, using defaults');
-    }
-    resolve();
-  });
-});
-async function requireSettingsReady() {
-  await settingsReady;
-  if (settingsLoadError) throw settingsLoadError;
+function invalidateSettings() {
+  settingsGeneration++;
+  settingsReady = null;
 }
 
-// Listen for settings changes
-chrome.storage.onChanged.addListener((changes, namespace) => {
-  if (namespace === 'sync' && changes.imageUploaderSettings) {
-    settingsChanged = true;
-    settingsLoadError = null;
-    CONFIG = changes.imageUploaderSettings.newValue;
-    console.log('Settings updated');
+function loadCurrentSettings() {
+  if (!settingsReady) {
+    const pending = settingsStore.read();
+    settingsReady = pending;
+    void pending.catch(() => {
+      if (settingsReady === pending) settingsReady = null;
+    });
   }
+  return settingsReady;
+}
+
+async function requireSettingsReady() {
+  let generation;
+  do {
+    generation = settingsGeneration;
+    try {
+      const settings = await loadCurrentSettings();
+      if (generation === settingsGeneration) CONFIG = settings;
+    } catch (error) {
+      if (generation === settingsGeneration) throw error;
+    }
+  } while (generation !== settingsGeneration);
+}
+
+async function getCurrentSettings() {
+  await requireSettingsReady();
+  return CONFIG;
+}
+
+chrome.storage.onChanged.addListener((changes, namespace) => {
+  if ((namespace === 'sync' && changes[settingsHelpers.SETTINGS_KEY]) ||
+      (namespace === 'local' && changes[settingsHelpers.CREDENTIALS_KEY])) invalidateSettings();
 });
 
 // Open settings page when extension is installed or updated
@@ -849,6 +849,17 @@ function readPreloadedImageDimensions(url, crossOrigin, referrerPolicy) {
 
 // Handle image save requests
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (['saveImages', 'processScreenshot', 'testConnection'].includes(message.action)) {
+    requireSettingsReady().then(
+      () => handleMediaMessage(message, sender, sendResponse),
+      () => sendResponse({success: false, error: 'Could not load storage settings. Try again.'})
+    ).catch(() => sendResponse({success: false, error: 'Could not start the storage operation.'}));
+    return true;
+  }
+  return handleMediaMessage(message, sender, sendResponse);
+});
+
+function handleMediaMessage(message, sender, sendResponse) {
   if (message.action === 'probePreloadedImage') {
     if (!sender.tab || !sender.documentId || typeof message.url !== 'string' ||
         !/^https?:\/\//i.test(message.url)) return false;
@@ -1082,9 +1093,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
     }
     
-    console.log('Processing screenshot with current config:', {...CONFIG,
-      receiver: CONFIG.receiver ? {...CONFIG.receiver, token: '[redacted]'} : CONFIG.receiver});
-    
     const promises = [];
     
     if (CONFIG.local && CONFIG.local.enabled) {
@@ -1259,7 +1267,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     
     return true; // Keep the message channel open for async response
   }
-});
+}
 
 // Process images in controlled batches
 async function processImagesInBatches(images, sourceInfo, tabId) {
@@ -1445,9 +1453,6 @@ async function processImage(image, sourceInfo) {
         console.warn('Could not parse URL for domain folder:', e);
       }
     }
-    
-    console.log('Processing image with current config:', {...CONFIG,
-      receiver: CONFIG.receiver ? {...CONFIG.receiver, token: '[redacted]'} : CONFIG.receiver});
     
     const promises = [];
     

@@ -29,12 +29,11 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
   const settings = {
     useS3: true,
     s3: {
-      region: '', bucketName: '', folderPath: '', accessKeyId: '',
-      secretAccessKey: '', makePublic: false
+      region: '', bucketName: '', folderPath: '', makePublic: false
     },
     r2: {
       accountId: '', bucketName: '', folderPath: '', useApiToken: false,
-      accessKeyId: '', secretAccessKey: '', apiToken: '', makePublic: false
+      makePublic: false
     },
     local: {
       enabled: true,
@@ -50,7 +49,10 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
     useDomainFolders: true,
     progressUpdateInterval: 5
   };
-  settings.receiver = {enabled: true, url: 'http://127.0.0.1:8765', token: 'must-not-log-receiver-token'};
+  settings.receiver = {enabled: true, url: 'http://127.0.0.1:8765'};
+  const credentials = {s3: {accessKeyId: 'fixture-s3-key', secretAccessKey: 'fixture-s3-secret'},
+    r2: {accessKeyId: 'fixture-r2-key', secretAccessKey: 'fixture-r2-secret', apiToken: 'fixture-r2-token'},
+    receiver: {url: settings.receiver.url, token: 'must-not-log-receiver-token'}};
   const sandbox = {
     PageImageSaverHelpers: helpers,
     PageImageSaverTakeover: require('../takeover_runner.js'),
@@ -75,9 +77,11 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
       webRequest: { onCompleted: chromeEvent() },
       alarms: {onAlarm: chromeEvent(), create() {}},
       storage: {
-        sync: { get: (_key, callback) => callback({ imageUploaderSettings: settings }) },
+        sync: {
+          get: (_key, callback) => callback({imageUploaderSettings: settings}),
+        },
         local: {
-          get: (_key, callback) => callback({ failedUploads: [] }),
+          get: (_key, callback) => callback({imageUploaderCredentials: {credentials}, failedUploads: []}),
           set: (_value, callback) => { if (callback) callback(); }
         },
         onChanged: chromeEvent()
@@ -145,8 +149,7 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
   const imageResult = await sandbox.processImage({url: 'https://shop.example.com/product.png'},
     {url: 'https://shop.example.com/products/one'});
   assert.equal(imageResult.success, true);
-  assert.ok(logs.some(items => items[0] === 'Processing image with current config:'));
-  assert.ok(!JSON.stringify(logs).includes(settings.receiver.token));
+  assert.doesNotMatch(JSON.stringify(logs), /must-not-log-receiver-token|fixture-s3-|fixture-r2-/);
 
   for (const listener of listeners) {
     listener({ action: 'captureFailureNotice', reason: 'automatic product gallery readiness timeout' },
@@ -163,8 +166,8 @@ test('selected image reports incomplete evidence when its JSON sidecar download 
   const downloadChanges = [];
   const settings = {
     useS3: true,
-    s3: { region: '', bucketName: '', folderPath: '', accessKeyId: '', secretAccessKey: '', makePublic: false },
-    r2: { accountId: '', bucketName: '', folderPath: '', useApiToken: false, accessKeyId: '', secretAccessKey: '', apiToken: '', makePublic: false },
+    s3: { region: '', bucketName: '', folderPath: '', makePublic: false },
+    r2: { accountId: '', bucketName: '', folderPath: '', useApiToken: false, makePublic: false },
     local: { enabled: true, subfolderPerDomain: true, saveJson: true, baseFolder: 'Gold Evidence' },
     retry: { enabled: true, maxRetries: 3, showNotification: true },
     preserveFilenames: true, addMetadata: true, maxConcurrentUploads: 3,
@@ -184,7 +187,9 @@ test('selected image reports incomplete evidence when its JSON sidecar download 
       webRequest: { onCompleted: chromeEvent() },
       alarms: {onAlarm: chromeEvent(), create() {}},
       storage: {
-        sync: { get: (_key, callback) => callback({ imageUploaderSettings: settings }) },
+        sync: {
+          get: (_key, callback) => callback({imageUploaderSettings: settings}),
+        },
         local: { get: (_key, callback) => callback({ failedUploads: [] }), set: (_value, callback) => { if (callback) callback(); } },
         onChanged: chromeEvent()
       },
@@ -231,7 +236,7 @@ test('selected image reports incomplete evidence when its JSON sidecar download 
   vm.runInContext(source, context, { filename: backgroundPath });
 
   const result = await vm.runInContext(
-    "processImage({ url: 'https://shop.example.com/one.jpg' }, { url: 'https://shop.example.com/products/one', title: 'One' })",
+    "getCurrentSettings().then(() => processImage({ url: 'https://shop.example.com/one.jpg' }, { url: 'https://shop.example.com/products/one', title: 'One' }))",
     context
   );
 

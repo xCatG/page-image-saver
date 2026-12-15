@@ -39,7 +39,7 @@ class ReceiverOptionsBrowser(unittest.TestCase):
                 try:
                     page = context.new_page()
                     page.goto(origin + '/settings.html')
-                    page.wait_for_function("() => document.querySelector('#concurrent-uploads').value !== ''")
+                    page.wait_for_function("() => !document.querySelector('#save-settings').disabled")
                     page.locator('#receiver-enabled').check()
                     page.locator('#receiver-url').fill('')
                     page.locator('#receiver-token').fill('')
@@ -77,7 +77,8 @@ class ReceiverOptionsBrowser(unittest.TestCase):
                     page.locator('#receiver-token').fill('')
                     page.locator('#settings-form').evaluate("f => f.requestSubmit()")
                     page.wait_for_function("() => document.querySelector('#status-message').textContent.includes('Settings saved')")
-                    self.assertFalse(worker.evaluate("chrome.storage.sync.get('imageUploaderSettings').then(x => x.imageUploaderSettings.receiver.enabled)"))
+                    settings = page.evaluate("chrome.runtime.sendMessage({action:'getUploaderSettings'})")
+                    self.assertFalse(settings['settings']['receiver']['enabled'])
                 finally:
                     server.shutdown(); server.server_close(); thread.join()
             finally:

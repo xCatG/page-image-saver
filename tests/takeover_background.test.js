@@ -145,7 +145,7 @@ function captureBridge() {
   const captureSource = source.slice(captureStart, source.indexOf('/*\n  The product capture path'));
   const acquisitions = [];
   const imageRequests = [];
-  b.sandbox.CONFIG = {receiver: {enabled: true}};
+  b.sandbox.CONFIG = {receiver: {enabled: true, url: 'http://127.0.0.1:8765', token: 'fixture-token'}};
   b.sandbox.requireSettingsReady = async () => {};
   b.sandbox.fetch = async url => {
     imageRequests.push(url);

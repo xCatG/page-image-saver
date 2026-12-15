@@ -244,10 +244,12 @@ test('background capture message selects receiver without using cloud settings',
       webRequest: {onCompleted: passive()},
       alarms: {onAlarm: passive(), create() {}},
       storage: {sync: {get: (_key, callback) => callback({imageUploaderSettings: {
-        receiver: settings, useS3: true, s3: {bucketName: 'old-cloud', accessKeyId: 'old', secretAccessKey: 'old'},
-        r2: {}, local: {enabled: false}
-      }})}, local: {get: (_key, callback) => callback({failedUploads: []}),
-        set: (_value, callback) => callback?.()}, onChanged: passive()},
+        receiver: {enabled: true, url: settings.url},
+        s3: {bucketName: 'old-cloud'}, local: {enabled: false}
+      }})}, local: {get: (_key, callback) => callback({imageUploaderCredentials: {credentials: {
+        receiver: {url: settings.url, token: settings.token},
+        s3: {accessKeyId: 'fixture-access', secretAccessKey: 'fixture-secret'}
+      }}})}, onChanged: passive()},
       contextMenus: {removeAll: callback => callback(), create() {}, onClicked: passive()},
       notifications: {create() {}}, action: {onClicked: passive()}, commands: {onCommand: passive()},
       scripting: {executeScript: async () => []},

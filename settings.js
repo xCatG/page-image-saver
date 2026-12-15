@@ -12,6 +12,8 @@ document.addEventListener('DOMContentLoaded', () => {
   const testConnectionBtn = document.getElementById('test-connection');
   const goldCapturePresetBtn = document.getElementById('gold-capture-preset');
   const statusMessageDiv = document.getElementById('status-message');
+  const saveSettingsBtn = document.getElementById('save-settings');
+  let loadedSettings;
   
   // Domain filter elements
   const newDomainInput = document.getElementById('new-domain');
@@ -52,7 +54,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   goldCapturePresetBtn.addEventListener('click', () => {
-    applyGoldCapturePreset();
+    saveSettings(true);
   });
   
   // Handle domain filter actions
@@ -68,88 +70,122 @@ document.addEventListener('DOMContentLoaded', () => {
     clearIgnoredUrls();
   });
   
-  // Function to load saved settings
-  function loadSettings() {
-    chrome.storage.sync.get(['imageUploaderSettings', 'domainSizeFilters', 'ignoredImageUrls'], (result) => {
-      const settings = result.imageUploaderSettings || getDefaultSettings();
-      
-      // Set storage type
-      storageTypeSelect.value = settings.useS3 ? 's3' : 'r2';
-      storageTypeSelect.dispatchEvent(new Event('change'));
-      
-      // Set S3 fields
-      document.getElementById('s3-region').value = settings.s3.region || '';
-      document.getElementById('s3-bucket').value = settings.s3.bucketName || '';
-      document.getElementById('s3-folder').value = settings.s3.folderPath || '';
-      document.getElementById('s3-access-key').value = settings.s3.accessKeyId || '';
-      document.getElementById('s3-secret-key').value = settings.s3.secretAccessKey || '';
-      document.getElementById('s3-public').checked = settings.s3.makePublic || false;
-      
-      // Set R2 fields
-      document.getElementById('r2-account-id').value = settings.r2.accountId || '';
-      document.getElementById('r2-bucket').value = settings.r2.bucketName || '';
-      document.getElementById('r2-folder').value = settings.r2.folderPath || '';
-      
-      // Set R2 auth method
-      if (settings.r2.useApiToken) {
-        document.getElementById('r2-auth-token').checked = true;
-        document.getElementById('r2-api-token').value = settings.r2.apiToken || '';
-      } else {
-        document.getElementById('r2-auth-api-keys').checked = true;
-        document.getElementById('r2-access-key').value = settings.r2.accessKeyId || '';
-        document.getElementById('r2-secret-key').value = settings.r2.secretAccessKey || '';
-      }
-      
-      // Trigger auth method radio change event
-      for (const radio of r2AuthMethodRadios) {
-        if (radio.checked) {
-          radio.dispatchEvent(new Event('change'));
-          break;
-        }
-      }
-      
-      document.getElementById('r2-public').checked = settings.r2.makePublic || false;
-      
-      if (settings.local) {
-        document.getElementById('local-enabled').checked = settings.local.enabled || false;
-        document.getElementById('local-base-folder').value = settings.local.baseFolder || 'PageImageSaver';
-        document.getElementById('local-subfolder').checked = settings.local.subfolderPerDomain || false;
-        document.getElementById('local-save-json').checked = settings.local.saveJson || false;
-      }
-      document.getElementById('receiver-enabled').checked = settings.receiver?.enabled === true;
-      document.getElementById('receiver-url').value = settings.receiver?.url || '';
-      document.getElementById('receiver-token').value = settings.receiver?.token || '';
-      
-      // Set retry settings
-      if (settings.retry) {
-        document.getElementById('retry-enabled').checked = settings.retry.enabled !== false; // Default to true
-        document.getElementById('retry-notifications').checked = settings.retry.showNotification !== false; // Default to true
-      }
-      
-      // Set general settings
-      document.getElementById('preserve-filenames').checked = settings.preserveFilenames;
-      document.getElementById('add-metadata').checked = settings.addMetadata;
-      document.getElementById('use-domain-folders').checked = settings.useDomainFolders !== false; // Default to true if not set
-      document.getElementById('concurrent-uploads').value = settings.maxConcurrentUploads.toString();
-      
-      // Set minimum file size (convert bytes to KB)
-      const minFileSizeKB = Math.round(settings.minFileSize / 1024) || 5;
-      document.getElementById('min-file-size').value = minFileSizeKB;
-      
-      // Load domain filters
-      const domainFilters = result.domainSizeFilters || {};
-      loadDomainFiltersTable(domainFilters);
+  function setSettingsButtonsDisabled(disabled) {
+    for (const button of [saveSettingsBtn, goldCapturePresetBtn, testConnectionBtn]) button.disabled = disabled;
+  }
 
-      // Load ignored URLs
+  function settingsRequest(message) {
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage(message, response => {
+        if (chrome.runtime.lastError || !response) reject(new Error('Could not reach the extension worker.'));
+        else if (!response.success) reject(new Error(response.error || 'Settings request failed.'));
+        else resolve(response.settings);
+      });
+    });
+  }
+
+  async function loadSettings() {
+    setSettingsButtonsDisabled(true);
+    try {
+      loadedSettings = await settingsRequest({action: 'getUploaderSettings'});
+      populateSettingsForm(loadedSettings);
+      setSettingsButtonsDisabled(false);
+      showMissingCredentials(loadedSettings);
+    } catch (error) {
+      showStatusMessage(error.message, 'error');
+      return;
+    }
+    chrome.storage.sync.get(['domainSizeFilters', 'ignoredImageUrls'], result => {
+      if (storageFailed()) return;
+      loadDomainFiltersTable(result.domainSizeFilters || {});
       loadIgnoredUrlsTable(result.ignoredImageUrls || []);
     });
   }
-  
+
+  function showMissingCredentials(settings) {
+    const missing = [];
+    if (settings.receiver.enabled && !settings.receiver.token) missing.push('receiver token');
+    if (settings.s3.bucketName && (!settings.s3.accessKeyId || !settings.s3.secretAccessKey)) {
+      missing.push('S3 access keys');
+    }
+    if (settings.r2.accountId && settings.r2.bucketName) {
+      if (settings.r2.useApiToken && !settings.r2.apiToken) missing.push('R2 API token');
+      if (!settings.r2.useApiToken && (!settings.r2.accessKeyId || !settings.r2.secretAccessKey)) {
+        missing.push('R2 access keys');
+      }
+    }
+    if (missing.length) {
+      showStatusMessage(`Credentials are saved per device. Enter the missing ${missing.join(', ')} here, then save.`, 'info');
+    }
+  }
+
+  function populateSettingsForm(settings) {
+    // Set storage type
+    storageTypeSelect.value = settings.useS3 ? 's3' : 'r2';
+    storageTypeSelect.dispatchEvent(new Event('change'));
+
+    // Set S3 fields
+    document.getElementById('s3-region').value = settings.s3.region || '';
+    document.getElementById('s3-bucket').value = settings.s3.bucketName || '';
+    document.getElementById('s3-folder').value = settings.s3.folderPath || '';
+    document.getElementById('s3-access-key').value = settings.s3.accessKeyId || '';
+    document.getElementById('s3-secret-key').value = settings.s3.secretAccessKey || '';
+    document.getElementById('s3-public').checked = settings.s3.makePublic || false;
+
+    // Set R2 fields
+    document.getElementById('r2-account-id').value = settings.r2.accountId || '';
+    document.getElementById('r2-bucket').value = settings.r2.bucketName || '';
+    document.getElementById('r2-folder').value = settings.r2.folderPath || '';
+
+    // Set R2 auth method
+    document.getElementById('r2-auth-token').checked = settings.r2.useApiToken;
+    document.getElementById('r2-auth-api-keys').checked = !settings.r2.useApiToken;
+    document.getElementById('r2-api-token').value = settings.r2.apiToken;
+    document.getElementById('r2-access-key').value = settings.r2.accessKeyId;
+    document.getElementById('r2-secret-key').value = settings.r2.secretAccessKey;
+
+    // Trigger auth method radio change event
+    for (const radio of r2AuthMethodRadios) {
+      if (radio.checked) {
+        radio.dispatchEvent(new Event('change'));
+        break;
+      }
+    }
+
+    document.getElementById('r2-public').checked = settings.r2.makePublic || false;
+
+    if (settings.local) {
+      document.getElementById('local-enabled').checked = settings.local.enabled || false;
+      document.getElementById('local-base-folder').value = settings.local.baseFolder || 'PageImageSaver';
+      document.getElementById('local-subfolder').checked = settings.local.subfolderPerDomain || false;
+      document.getElementById('local-save-json').checked = settings.local.saveJson || false;
+    }
+    document.getElementById('receiver-enabled').checked = settings.receiver?.enabled === true;
+    document.getElementById('receiver-url').value = settings.receiver?.url || '';
+    document.getElementById('receiver-token').value = settings.receiver?.token || '';
+
+    // Set retry settings
+    if (settings.retry) {
+      document.getElementById('retry-enabled').checked = settings.retry.enabled !== false; // Default to true
+      document.getElementById('retry-notifications').checked = settings.retry.showNotification !== false; // Default to true
+    }
+
+    // Set general settings
+    document.getElementById('preserve-filenames').checked = settings.preserveFilenames;
+    document.getElementById('add-metadata').checked = settings.addMetadata;
+    document.getElementById('use-domain-folders').checked = settings.useDomainFolders !== false; // Default to true if not set
+    document.getElementById('concurrent-uploads').value = settings.maxConcurrentUploads.toString();
+
+    // Set minimum file size (convert bytes to KB)
+    const minFileSizeKB = settings.minFileSize / 1024;
+    document.getElementById('min-file-size').value = minFileSizeKB;
+  }
+
   // Build settings object from current form values
   function buildSettingsFromForm() {
     const useS3 = storageTypeSelect.value === 's3';
     const useR2ApiToken = document.getElementById('r2-auth-token').checked;
-    let minFileSizeKB = parseInt(document.getElementById('min-file-size').value, 10);
+    let minFileSizeKB = parseFloat(document.getElementById('min-file-size').value);
     if (isNaN(minFileSizeKB) || minFileSizeKB < 0) {
       minFileSizeKB = 5;
     }
@@ -168,9 +204,9 @@ document.addEventListener('DOMContentLoaded', () => {
         bucketName: document.getElementById('r2-bucket').value,
         folderPath: document.getElementById('r2-folder').value,
         useApiToken: useR2ApiToken,
-        accessKeyId: useR2ApiToken ? '' : document.getElementById('r2-access-key').value,
-        secretAccessKey: useR2ApiToken ? '' : document.getElementById('r2-secret-key').value,
-        apiToken: useR2ApiToken ? document.getElementById('r2-api-token').value : '',
+        accessKeyId: document.getElementById('r2-access-key').value,
+        secretAccessKey: document.getElementById('r2-secret-key').value,
+        apiToken: document.getElementById('r2-api-token').value,
         makePublic: document.getElementById('r2-public').checked
       },
       local: {
@@ -187,13 +223,14 @@ document.addEventListener('DOMContentLoaded', () => {
       retry: {
         enabled: document.getElementById('retry-enabled').checked,
         showNotification: document.getElementById('retry-notifications').checked,
-        maxRetries: 3
+        maxRetries: loadedSettings.retry.maxRetries
       },
       preserveFilenames: document.getElementById('preserve-filenames').checked,
       addMetadata: document.getElementById('add-metadata').checked,
       useDomainFolders: document.getElementById('use-domain-folders').checked,
       maxConcurrentUploads: parseInt(document.getElementById('concurrent-uploads').value, 10),
-      minFileSize: minFileSizeKB * 1024
+      minFileSize: Math.round(minFileSizeKB * 1024),
+      progressUpdateInterval: loadedSettings.progressUpdateInterval
     };
   }
 
@@ -209,54 +246,29 @@ document.addEventListener('DOMContentLoaded', () => {
     return true;
   }
 
-  // Function to save settings
-  function saveSettings() {
-    const settings = buildSettingsFromForm();
+  async function saveSettings(useGoldPreset = false) {
+    if (!loadedSettings || saveSettingsBtn.disabled) return;
+    const current = buildSettingsFromForm();
+    const settings = useGoldPreset ? PageImageSaverHelpers.buildGoldCaptureSettings(current) : current;
     if (!validateReceiverForm(settings.receiver)) return;
-    chrome.storage.sync.set({ imageUploaderSettings: settings }, () => {
-      showStatusMessage('Settings saved successfully!', 'success');
-    });
-  }
-
-  function applyGoldCapturePreset() {
-    const settings = PageImageSaverHelpers.buildGoldCaptureSettings(buildSettingsFromForm());
-    if (!validateReceiverForm(settings.receiver)) return;
-
-    chrome.storage.sync.set({ imageUploaderSettings: settings }, () => {
-      if (chrome.runtime.lastError) {
-        showStatusMessage('Could not save gold capture preset. Previous storage settings remain active.', 'error');
-        return;
-      }
-
-      document.getElementById('s3-region').value = settings.s3.region;
-      document.getElementById('s3-bucket').value = settings.s3.bucketName;
-      document.getElementById('s3-folder').value = settings.s3.folderPath;
-      document.getElementById('s3-access-key').value = settings.s3.accessKeyId;
-      document.getElementById('s3-secret-key').value = settings.s3.secretAccessKey;
-      document.getElementById('s3-public').checked = settings.s3.makePublic;
-
-      document.getElementById('r2-account-id').value = settings.r2.accountId;
-      document.getElementById('r2-bucket').value = settings.r2.bucketName;
-      document.getElementById('r2-folder').value = settings.r2.folderPath;
-      document.getElementById('r2-auth-api-keys').checked = true;
-      document.getElementById('r2-auth-token').checked = false;
-      document.getElementById('r2-access-key').value = settings.r2.accessKeyId;
-      document.getElementById('r2-secret-key').value = settings.r2.secretAccessKey;
-      document.getElementById('r2-api-token').value = settings.r2.apiToken;
-      document.getElementById('r2-public').checked = settings.r2.makePublic;
-      document.getElementById('r2-auth-api-keys').dispatchEvent(new Event('change'));
-
-      document.getElementById('local-enabled').checked = settings.local.enabled;
-      document.getElementById('local-base-folder').value = settings.local.baseFolder;
-      document.getElementById('local-subfolder').checked = settings.local.subfolderPerDomain;
-      document.getElementById('local-save-json').checked = settings.local.saveJson;
-
-      showStatusMessage('lingerie_trends gold capture preset applied and saved.', 'success');
-    });
+    setSettingsButtonsDisabled(true);
+    try {
+      loadedSettings = await settingsRequest({
+        action: 'saveUploaderSettings', settings, previous: loadedSettings
+      });
+      if (useGoldPreset) populateSettingsForm(loadedSettings);
+      showStatusMessage(useGoldPreset
+        ? 'lingerie_trends gold capture preset applied and saved.' : 'Settings saved successfully!', 'success');
+    } catch (error) {
+      showStatusMessage(error.message, 'error');
+    } finally {
+      setSettingsButtonsDisabled(false);
+    }
   }
 
   // Test connection to storage service
   function testConnection() {
+    if (!loadedSettings || testConnectionBtn.disabled) return;
     const formSettings = buildSettingsFromForm();
     if (!validateReceiverForm(formSettings.receiver)) return;
     showStatusMessage('Testing connection...', 'info');
@@ -275,7 +287,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const testBlob = new Blob(['test file content'], { type: 'text/plain' });
     const testFilename = `test-${Date.now()}.txt`;
 
-    const settings = buildSettingsFromForm();
+    const settings = formSettings;
     const useS3 = settings.useS3;
     const useR2ApiToken = settings.r2.useApiToken;
     
@@ -313,7 +325,9 @@ document.addEventListener('DOMContentLoaded', () => {
         filename: testFilename
       }
     }, (response) => {
-      if (response && response.success) {
+      if (chrome.runtime.lastError) {
+        showStatusMessage('Could not reach the extension worker.', 'error');
+      } else if (response && response.success) {
         showStatusMessage(`Connection successful! File uploaded to: ${response.url}`, 'success');
       } else {
         showStatusMessage(`Connection failed: ${response?.error || 'Unknown error'}`, 'error');
@@ -333,6 +347,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     
     chrome.storage.sync.get('domainSizeFilters', (result) => {
+      if (storageFailed()) return;
       const domainFilters = result.domainSizeFilters || {};
       
       // Add or update the filter
@@ -343,6 +358,7 @@ document.addEventListener('DOMContentLoaded', () => {
       
       // Save to storage
       chrome.storage.sync.set({ domainSizeFilters: domainFilters }, () => {
+        if (storageFailed()) return;
         showStatusMessage(`Filter for ${domain} saved`, 'success');
         
         // Reset input fields
@@ -359,6 +375,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // Remove a domain filter
   function removeDomainFilter(domain) {
     chrome.storage.sync.get('domainSizeFilters', (result) => {
+      if (storageFailed()) return;
       const domainFilters = result.domainSizeFilters || {};
       
       // Remove the filter
@@ -366,6 +383,7 @@ document.addEventListener('DOMContentLoaded', () => {
       
       // Save to storage
       chrome.storage.sync.set({ domainSizeFilters: domainFilters }, () => {
+        if (storageFailed()) return;
         showStatusMessage(`Filter for ${domain} removed`, 'success');
         
         // Reload the table
@@ -378,6 +396,7 @@ document.addEventListener('DOMContentLoaded', () => {
   function clearDomainFilters() {
     if (confirm('Are you sure you want to clear all domain filters?')) {
       chrome.storage.sync.set({ domainSizeFilters: {} }, () => {
+        if (storageFailed()) return;
         showStatusMessage('All domain filters cleared', 'success');
         
         // Reload the table
@@ -460,8 +479,10 @@ document.addEventListener('DOMContentLoaded', () => {
   // Remove a single ignored URL
   function removeIgnoredUrl(url) {
     chrome.storage.sync.get('ignoredImageUrls', (result) => {
+      if (storageFailed()) return;
       const list = (result.ignoredImageUrls || []).filter(u => u !== url);
       chrome.storage.sync.set({ ignoredImageUrls: list }, () => {
+        if (storageFailed()) return;
         showStatusMessage(`Removed ignored URL`, 'success');
         loadIgnoredUrlsTable(list);
       });
@@ -472,63 +493,31 @@ document.addEventListener('DOMContentLoaded', () => {
   function clearIgnoredUrls() {
     if (confirm('Are you sure you want to clear all ignored images?')) {
       chrome.storage.sync.set({ ignoredImageUrls: [] }, () => {
+        if (storageFailed()) return;
         showStatusMessage('All ignored images cleared', 'success');
         loadIgnoredUrlsTable([]);
       });
     }
   }
 
+  function storageFailed() {
+    if (!chrome.runtime.lastError) return false;
+    showStatusMessage('Could not access synced preferences. Try again.', 'error');
+    return true;
+  }
+
   // Show status message
   function showStatusMessage(message, type = 'info') {
-    statusMessageDiv.innerHTML = `<div class="alert alert-${type}">${message}</div>`;
+    const alert = document.createElement('div');
+    alert.className = `alert alert-${type}`;
+    alert.textContent = message;
+    statusMessageDiv.replaceChildren(alert);
     
     // Clear message after 5 seconds if it's a success message
     if (type === 'success') {
       setTimeout(() => {
-        statusMessageDiv.innerHTML = '';
+        if (statusMessageDiv.firstElementChild === alert) statusMessageDiv.replaceChildren();
       }, 5000);
     }
-  }
-  
-  // Get default settings
-  function getDefaultSettings() {
-    return {
-      useS3: true,
-      s3: {
-        region: '',
-        bucketName: '',
-        folderPath: 'web-images/',
-        accessKeyId: '',
-        secretAccessKey: '',
-        makePublic: false
-      },
-      r2: {
-        accountId: '',
-        bucketName: '',
-        folderPath: 'web-images/',
-        useApiToken: false,
-        accessKeyId: '',
-        secretAccessKey: '',
-        apiToken: '',
-        makePublic: false
-      },
-      local: {
-        enabled: false,
-        subfolderPerDomain: false,
-        saveJson: false,
-        baseFolder: 'PageImageSaver'
-      },
-      receiver: {enabled: false, url: '', token: ''},
-      retry: {
-        enabled: true,
-        showNotification: true,
-        maxRetries: 3
-      },
-      preserveFilenames: true,
-      addMetadata: true,
-      useDomainFolders: true,
-      maxConcurrentUploads: 3,
-      minFileSize: 5 * 1024 // 5KB in bytes
-    };
   }
 });

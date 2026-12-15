@@ -18,6 +18,8 @@ function bridge(status = 'running') {
   const requests = [];
   const errors = [];
   let releaseSettings;
+  let synced;
+  let syncLoaded = false;
   const stored = {catalogTakeoverRun: {
     version: 1, generation: 2, status, domain: 'shop.example.test',
     config: {takeover: {intervalMs: 10000}},
@@ -30,14 +32,22 @@ function bridge(status = 'running') {
   const event = listeners => ({addListener(fn) { listeners.push(fn); }});
   const passive = () => ({addListener() {}, removeListener() {}});
   const chrome = {
-    runtime: {lastError: null, onMessage: event(runtimeMessages),
+    runtime: {id: 'test-extension', getURL: path => 'chrome-extension://test-extension/' + path,
+      lastError: null, onMessage: event(runtimeMessages),
       onInstalled: event(installed), onStartup: event(startup)},
     webRequest: {onCompleted: passive()},
     alarms: {onAlarm: event(alarms), create(name, options) {scheduled.push({name,options});}, clear() {}},
     storage: {
-      sync: {get(_key, callback) { releaseSettings = callback; }},
+      sync: {
+        get(_key, callback) {
+          if (syncLoaded) callback(synced);
+          else releaseSettings = callback;
+        },
+        set(value, callback) { synced = value; callback(); }
+      },
       local: {get(key, callback) { callback({[key]: stored[key]}); },
         set(value, callback) { Object.assign(stored, value); callback?.(); }},
+      session: {get(_key, callback) { callback({}); }},
       onChanged: event(settingsChanges)
     },
     notifications: {create() {}},
@@ -70,23 +80,35 @@ function bridge(status = 'running') {
   vm.runInNewContext(source, sandbox, {filename: 'background.js'});
   const flush = () => new Promise(resolve => setImmediate(resolve));
   return {chrome, stored, startup, installed, scheduled, alarms, requests, errors, flush, settingsChanges, createdTabs,
-    capture() {
+    send(message, sender = {tab: {id: 8}}) {
       return new Promise(resolve => {
-        const message = {action: 'captureProductLocal', payload: {
-          identity: {domain: 'shop.example.test', product_url: productUrl,
-            color_key: 'url', selected_color: null}}};
         for (const listener of runtimeMessages) {
-          if (listener(message, {tab: {id: 8}}, resolve) === true) return;
+          if (listener(message, sender, resolve) === true) return;
         }
         resolve(null);
       });
     },
-    loadSettings() { releaseSettings({imageUploaderSettings: {receiver}}); },
+    capture() {
+      return this.send({action: 'captureProductLocal', payload: {
+        identity: {domain: 'shop.example.test', product_url: productUrl,
+          color_key: 'url', selected_color: null}}});
+    },
+    loadSettings(receiverSettings = receiver) {
+      synced = {imageUploaderSettings: {receiver: receiverSettings}};
+      if (syncLoaded) settingsChanges[0]({imageUploaderSettings: {newValue: synced.imageUploaderSettings}}, 'sync');
+      else {
+        syncLoaded = true;
+        releaseSettings(synced);
+      }
+    },
     failSettings() {
-      chrome.runtime.lastError = {message: 'sync storage unavailable'};
+      chrome.runtime.lastError = {message: 'injected storage details'};
       releaseSettings({});
       chrome.runtime.lastError = null;
+      syncLoaded = true;
+      synced = {};
     }};
+
 }
 
 for (const trigger of ['startup', 'alarm']) {
@@ -109,11 +131,12 @@ for (const trigger of ['startup', 'alarm']) {
 test('sync storage failure settles the gate without changing saved capture evidence', async () => {
   const b = bridge();
   b.startup[0]();
+  await b.flush();
   b.failSettings();
   await b.flush();
   assert.equal(b.stored.catalogTakeoverRun.products[0].status, 'captured');
   assert.deepEqual(b.requests, []);
-  assert.match(String(b.errors[0]), /sync storage unavailable/);
+  assert.match(String(b.errors[0]), /Settings storage unavailable \(sync get\)/);
 });
 
 test('manual product capture waits for persisted receiver settings', async () => {
@@ -134,7 +157,7 @@ test('manual product capture waits for persisted receiver settings', async () =>
 for (const status of ['running','paused']) test(`worker boot and duplicate update notifications recover ${status} once`,async()=>{
  const b=bridge(status);b.stored.catalogTakeoverRun.current={phase:'product',url:productUrl,binding:{documentId:'dead'}};
  b.installed[0]({reason:'update'});b.startup[0]();b.installed[0]({reason:'update'});
- b.loadSettings();await b.flush();
+ await b.flush();b.loadSettings();await b.flush();
  assert.equal(b.errors.length,0);
  if(status==='running') {
   assert.equal(b.stored.catalogTakeoverRun.status,'complete');
@@ -148,14 +171,14 @@ for (const status of ['running','paused']) test(`worker boot and duplicate updat
  }
 });
 test('worker boot alone resumes a running saved run',async()=>{
- const b=bridge();b.loadSettings();await b.flush();
+ const b=bridge();await b.flush();b.loadSettings();await b.flush();
  assert.equal(b.stored.catalogTakeoverRun.status,'complete');assert.equal(b.requests.length,1);
 });
 
 test('a restored settings value allows boot recovery to retry after storage failure',async()=>{
- const b=bridge();b.failSettings();await b.flush();
+ const b=bridge();await b.flush();b.failSettings();await b.flush();
  assert.equal(b.stored.catalogTakeoverRun.status,'running');assert.equal(b.requests.length,0);
- b.settingsChanges[0]({imageUploaderSettings:{newValue:{receiver}}},'sync');
+ b.loadSettings();
  b.alarms[0]({name:'catalog-takeover-step'});await b.flush();
  assert.equal(b.stored.catalogTakeoverRun.status,'complete');assert.equal(b.requests.length,1);
 });
@@ -163,11 +186,62 @@ test('a restored settings value allows boot recovery to retry after storage fail
 for(const status of ['running','paused'])test(`worker boot ${status} pending queue opens only an authorized running tab`,async()=>{
  const b=bridge(status);b.stored.catalogTakeoverRun.products[0]={url:productUrl,status:'pending'};
  b.stored.catalogTakeoverRun.current={phase:'product',url:productUrl,binding:{documentId:'dead'}};
- b.loadSettings();await b.flush();
+ await b.flush();b.loadSettings();await b.flush();
  assert.equal(b.errors.length,0);assert.equal(b.createdTabs.length,status==='running'?1:0);
  if(status==='running') {
   assert.equal(b.createdTabs[0].url,productUrl);assert.equal(b.createdTabs[0].active,false);
   assert.equal(b.stored.catalogTakeoverRun.status,'paused');
   assert.match(b.stored.catalogTakeoverRun.reason,/fixture stopped after navigation/);
  } else assert.equal(b.stored.catalogTakeoverRun.status,'paused');
+});
+
+for (const action of ['saveImages', 'processScreenshot']) {
+  test(`${action} waits for settings and reports a failed read without opening settings`, async () => {
+    const b = bridge('paused');
+    let response;
+    const pending = b.send({action, images: []}).then(result => { response = result; });
+    await b.flush();
+    assert.equal(response, undefined);
+    b.failSettings();
+    await pending;
+    assert.equal(response.success, false);
+    assert.match(response.error, /Could not load storage settings/);
+    assert.deepEqual(b.createdTabs, []);
+  });
+}
+
+test('only the options document can read or update credentials and stale form saves are refused', async () => {
+  const b = bridge('paused');
+  const options = {id: b.chrome.runtime.id, url: b.chrome.runtime.getURL('settings.html')};
+  assert.equal(await b.send({action: 'getUploaderSettings'}), null);
+  assert.equal(await b.send({action: 'saveReceiverSettings', receiver}, {id: options.id, url: productUrl}), null);
+  await b.flush();
+  b.loadSettings();
+  const read = await b.send({action: 'getUploaderSettings'}, options);
+  assert.equal(read.success, true);
+  assert.equal(read.settings.receiver.token, receiver.token);
+
+  const updated = {...receiver, token: 'replacement-test-token'};
+  const response = await b.send({action: 'saveReceiverSettings', receiver: updated}, options);
+  assert.equal(response.success, true);
+  assert.equal(response.settings, undefined);
+  const stale = await b.send({action: 'saveUploaderSettings', previous: read.settings, settings: read.settings}, options);
+  assert.equal(stale.success, false);
+  assert.match(stale.error, /Settings changed/);
+  assert.equal((await b.send({action: 'getUploaderSettings'}, options)).settings.receiver.token, updated.token);
+});
+
+test('an enabled receiver without a device-local token blocks capture, start and resume', async () => {
+  const b = bridge('paused');
+  await b.flush();
+  b.loadSettings({enabled: true, url: receiver.url});
+  const replies = [await b.capture()];
+  for (const action of ['takeoverStart', 'takeoverResume']) replies.push(await b.send({action}));
+  for (const response of replies) {
+    assert.equal(response.success, false);
+    assert.match(response.error, /enter a valid receiver token.*on this device/i);
+  }
+  assert.deepEqual(b.requests, []);
+  assert.deepEqual(b.createdTabs, []);
+  assert.equal(b.stored.catalogTakeoverRun.status, 'paused');
 });
