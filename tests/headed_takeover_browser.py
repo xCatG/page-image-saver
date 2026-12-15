@@ -1,10 +1,14 @@
-"""Headed end-to-end runner tests with routed pages and a loopback receiver."""
+"""Headed end-to-end tests with routed pages and the real loopback receiver.
+
+Run with uv run --offline --with playwright --with pillow python tests/headed_takeover_browser.py -v.
+Use LINGERIE_TRENDS_ROOT if the receiver checkout is not a sibling directory.
+"""
 
 from base64 import b64decode
 from contextlib import contextmanager
 from hashlib import sha256
 from html import escape
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 import json
 import os
 import re
@@ -22,7 +26,9 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, os.environ.get("LINGERIE_TRENDS_ROOT", str(ROOT.parent / "lingerie_trends")))
 
+from lingerie_trends.catalog_capture_receiver import CaptureReceiver, ReceiverHandler
 from scripts import headed_takeover as runner
 
 SITE = "https://us.chantelle.com"
@@ -31,65 +37,29 @@ PRODUCTS = [SITE + "/product/" + name for name in ("bra-black", "brief-black", "
 IMAGE = "https://imagedelivery.net/fixture/prod/production/P/STYLE/BLACK/w=1024"
 PNG = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aAn8AAAAASUVORK5CYII=")
 TOKEN = "fixture-receiver-token"
-STAMP = "2026-12-14T00:00:00Z"
 
 
 @contextmanager
-def receiver():
-    published = []
-    evidence = {}
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *_):
-            pass
-
-        def respond(self, status, payload):
-            body = json.dumps(payload).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def do_POST(self):
-            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if self.headers.get("X-Capture-Token") != TOKEN:
-                self.respond(401, {"error": "token rejected"})
-            elif self.path == "/v1/already":
-                match = any(record["identity"]["product_url"] == data["identity"]["product_url"]
-                            for record in published)
-                self.respond(200, {"complete": match, "captured_at": STAMP})
-            elif self.path == "/v1/completion":
-                record = data["record"]
-                saved = record["evidence"]
-                refs = [saved["html"], saved["jsonld"], *saved["images"]]
-                if any(evidence.get(f'{data["bundle"]}/{ref["path"]}') != ref["sha256"] for ref in refs):
-                    self.respond(400, {"error": "missing fixture evidence"})
-                    return
-                published.append(record)
-                self.respond(200, {"status": "published", "captured_at": STAMP})
-            else:
-                self.respond(404, {"error": "unexpected path"})
-
-        def do_PUT(self):
-            body = self.rfile.read(int(self.headers["Content-Length"]))
-            digest = sha256(body).hexdigest()
-            if self.path != "/v1/evidence" or self.headers.get("X-Capture-Token") != TOKEN:
-                self.respond(401, {"error": "unexpected evidence request"})
-            elif self.headers["X-Content-SHA256"] != digest:
-                self.respond(400, {"error": "incorrect hash"})
-            else:
-                evidence[self.headers["X-Capture-Path"]] = digest
-                self.respond(200, {"status": "stored", "bytes": len(body), "sha256": digest})
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+def receiver(root):
+    # Chromium derives the unpacked extension ID from the manifest's public key.
+    public_key = b64decode(json.loads((ROOT / "manifest.json").read_text())["key"])
+    extension_id = sha256(public_key).hexdigest()[:32].translate(
+        str.maketrans("0123456789abcdef", "abcdefghijklmnop"))
+    root.mkdir()
+    marker_id = "headed-capture-fixture"
+    (root / ".catalog-capture-marker").write_text(marker_id + "\n")
+    app = CaptureReceiver(root, token=TOKEN, extension_origin=f"chrome-extension://{extension_id}",
+                          marker_id=marker_id)
+    with ThreadingHTTPServer(("127.0.0.1", 0), ReceiverHandler) as server:
+        server.app = app
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f"http://127.0.0.1:{server.server_port}", published
+            yield f"http://127.0.0.1:{server.server_port}"
         finally:
             server.shutdown()
             thread.join()
+
 
 def storefront_cases():
     fixtures = ROOT / "tests/fixtures"
@@ -222,7 +192,9 @@ class HeadedTakeoverTest(unittest.TestCase):
             print(f"no display exit {proc.returncode} | {(root / 'status').read_text().strip()}", flush=True)
 
     def run_case(self, kind, expected, visits, denied=None, storefront=None):
-        with tempfile.TemporaryDirectory(prefix="pis-headed-test-") as temp, receiver() as (url, published):
+        with tempfile.TemporaryDirectory(prefix="pis-headed-test-") as temp, receiver(
+                Path(temp) / "receiver"
+        ) as url:
             root = Path(temp)
             extension = ROOT
             if kind == "seeds":
@@ -273,6 +245,10 @@ class HeadedTakeoverTest(unittest.TestCase):
                 return terminal
 
             terminal = run_child()
+            published = sorted(
+                (json.loads(path.read_text()) for path in (root / "receiver").glob("*/captures/*.json")),
+                key=lambda row: row["captured_at"],
+            )
             observed = [line.split() for line in trace.read_text().splitlines()]
             self.assertEqual([address for _, address in observed], visits)
             if storefront:

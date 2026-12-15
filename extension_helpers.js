@@ -363,10 +363,16 @@
     }));
   }
 
+  function captureV1Product(product) {
+    return {name: product?.name ?? null, sku: product?.sku ?? null,
+      product_id: product?.product_id ?? null, color: product?.color ?? null,
+      offers: {price: product?.offers?.price ?? null, currency: product?.offers?.currency ?? null}};
+  }
+
   function buildCaptureCompletion(data) {
     return {schema_version: 1, format: 'page-image-saver-capture/v1',
       identity: data.identity, captured_at: data.captured_at, scope: data.scope,
-      product: data.product, evidence: {html: data.html, jsonld: data.jsonld, images: data.images}};
+      product: captureV1Product(data.product), evidence: {html: data.html, jsonld: data.jsonld, images: data.images}};
   }
 
   async function captureSha256(bytes) {
@@ -402,7 +408,11 @@
     if (!/^[a-z0-9.-]+$/.test(domain)) throw new Error('unsafe capture domain');
     const base = `PageImageSaver/captures/${identityHash.slice(0, 32)}/${attempt}`;
     const html = encode(payload.html);
-    const jsonld = encode(JSON.stringify(payload.jsonld));
+    // The v1 validator requires evidence facts and completion product to share the same schema.
+    const productEvidence = payload.jsonld?.format === 'page-image-saver-product-evidence/v1'
+      ? {...payload.jsonld, facts: captureV1Product(payload.jsonld.facts)}
+      : payload.jsonld;
+    const jsonld = encode(JSON.stringify(productEvidence));
     const htmlRef = {path: 'page.html', sha256: await captureSha256(html), bytes: html.byteLength};
     const jsonldRef = {path: 'product.json', sha256: await captureSha256(jsonld), bytes: jsonld.byteLength};
     await io.saveBytes(`${base}/${htmlRef.path}`, html);

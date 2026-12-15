@@ -447,3 +447,28 @@ test('readiness timeout retains the last gallery diagnostic without ending hydra
     /gallery readiness timeout: Shirohato gallery: image 2 is not an absolute URL/);
   assert.ok(now > 3);
 });
+
+test('v1 export keeps scope metadata outside the completion product and evidence facts', async () => {
+  const product = {name: 'Fixture bra', sku: 'BRA-1', product_id: null,
+    color: 'Black', offers: {price: '42.00', currency: 'USD'}};
+  const source = {'@type': 'Product', name: product.name, category: 'Lingerie > Bras'};
+  const facts = {...product, category: source.category};
+  const jsonld = {...helpers.captureProductEvidence([source]), facts};
+  const saved = new Map();
+  const record = await helpers.exportProductCapture({
+    identity: {domain: 'shop.example.test', product_url: 'https://shop.example.test/bra',
+      color_key: 'url', selected_color: 'Black'},
+    captured_at: '2026-12-14T00:00:00Z', scope: {decision: 'include', reason: 'Lingerie'},
+    product: facts, jsonld, html: '<html></html>',
+    images: [{original_url: 'https://cdn.example.test/bra.jpg', fetched_url: 'https://cdn.example.test/bra.jpg'}]
+  }, {
+    attemptId: '1111111111111111',
+    fetchImage: async () => ({bytes: new Uint8Array([0xff, 0xd8, 0xff]), contentType: 'image/jpeg'}),
+    saveBytes: async (path, bytes) => saved.set(path.split('/').pop(), bytes)
+  });
+  const evidence = JSON.parse(new TextDecoder().decode(saved.get('product.json')));
+  assert.deepEqual(record.product, product);
+  assert.deepEqual(evidence.facts, product);
+  assert.deepEqual(evidence.jsonld, [source]);
+  assert.equal(facts.category, source.category);
+});
