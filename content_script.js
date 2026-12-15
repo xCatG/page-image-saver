@@ -2990,6 +2990,8 @@ async function inspectTakeoverPage(config, mode = 'capture', expect = null, chal
       product: {...product, category}, colorLinks,
       imageCount: captureGallery(config, 'site').length};
   }
+  if (expect === 'product')
+    throw globalThis.PageImageSaverHelpers.productEvidenceError('Expected product page marker missing');
   if (config.listing?.enabled === false)
     throw new Error('Discovery needs saved listing evidence for pagination and totals');
   const inspectListing = globalThis.PageImageSaverHelpers.siteHooks?.[config.listing?.inspector]?.inspectListing;
