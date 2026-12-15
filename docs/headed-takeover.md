@@ -36,8 +36,9 @@ for each invocation you want to track independently.
 
 - Exit 0 writes `DONE` with receiver-confirmed captures, verified skips, gone
   products and exclusions.
-- Exit 3 writes `PAUSED` with the extension's reason. Inspect it before taking
-  any further action. Reopening a profile with a saved pause reports that pause.
+- Exit 3 writes `PAUSED` with the extension's reason. Three failed products in a
+  row also pause the run. Inspect the reason before taking any further action.
+  Reopening a profile with a saved pause reports that pause.
 - Exit 1 writes `ERROR` for setup failures, interrupted runs, incomplete
   discovery or captures that finish with gaps. If interrupted mid-run, keep
   that profile for inspection and use a fresh dedicated profile when ready to

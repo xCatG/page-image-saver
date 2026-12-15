@@ -578,38 +578,38 @@ test('fixed queue rejects changed or removed existing query parameters', async (
   }
 });
 
-test('five consecutive fixed queue failures pause across worker restarts', async () => {
+test('three consecutive fixed queue failures pause across worker restarts', async () => {
   const urls=Array.from({length:6},(_,i)=>bra+'/'+i);
   const pages=Object.fromEntries(urls.map(url=>[url,{kind:'listing',url}]));
   const r=rig(pages,{}, {verifyResult:{storage:'receiver',status:'missing'}});
   await r.runner().importDiscovery(site,[discoverySource(urls)]);
   await r.runner().start();
-  for(let i=0;i<5;i++){await r.runner().tick();r.advance(10000);}
+  for(let i=0;i<3;i++){await r.runner().tick();r.advance(10000);}
   assert.equal(r.memory.run.status,'paused');
-  assert.match(r.memory.run.reason,/5 consecutive/);
-  assert.equal(r.memory.run.products[5].status,'pending');
-  assert.equal(r.visits.length,5);
+  assert.match(r.memory.run.reason,/3 consecutive/);
+  assert.equal(r.memory.run.products[3].status,'pending');
+  assert.equal(r.visits.length,3);
 });
 
-test('capture errors trigger the five-failure guard and verified skips reset it', async () => {
+test('capture errors trigger the three-failure guard and verified skips reset it', async () => {
   const urls=Array.from({length:6},(_,i)=>bra+'/'+i);
   const pages=Object.fromEntries(urls.map(url=>[url,{...braPage,url}]));
   const failures=Object.fromEntries(urls.map(url=>[url,new Error('image decode failed')]));
   const r=rig(pages,failures,{verifyResult:{storage:'receiver',status:'missing'}});
   await r.runner().importDiscovery(site,[discoverySource(urls)]);
   await r.runner().start();
-  for(let i=0;i<4;i++){await r.runner().tick();r.advance(10000);}
-  r.io.verify=async identity=>({storage:'receiver',status:identity.product_url===urls[4]?'already':'missing'});
+  for(let i=0;i<2;i++){await r.runner().tick();r.advance(10000);}
+  r.io.verify=async identity=>({storage:'receiver',status:identity.product_url===urls[2]?'already':'missing'});
   await r.runner().tick(); r.advance(10000); await r.runner().tick();
   assert.equal(r.memory.run.status,'running');
   assert.equal(r.memory.run.consecutiveFailures,1);
-  assert.equal(r.memory.run.products[4].status,'skipped');
+  assert.equal(r.memory.run.products[2].status,'skipped');
   const s=rig(pages,failures,{verifyResult:{storage:'receiver',status:'missing'}});
   await s.runner().importDiscovery(site,[discoverySource(urls)]);
   await s.runner().start();
-  for(let i=0;i<5;i++){await s.runner().tick();s.advance(10000);}
+  for(let i=0;i<3;i++){await s.runner().tick();s.advance(10000);}
   assert.equal(s.memory.run.status,'paused');
-  assert.match(s.memory.run.reason,/5 consecutive.*image decode failed/);
+  assert.match(s.memory.run.reason,/3 consecutive.*image decode failed/);
 });
 
 test('fixed queue redirects skip gone sources or fail invalid URLs; capture only the destination once at its own turn', async () => {
@@ -697,16 +697,16 @@ test('gone HTTP products preserve failure streak across restarts and export sepa
   const r=rig(pages,{}, {verifyResult:{storage:'receiver',status:'missing'}});
   await r.runner().importDiscovery(site,[discoverySource(urls)]);
   await r.runner().start();
-  for(let i=0;i<9;i++){await r.runner().tick();r.advance(10000);}
+  for(let i=0;i<7;i++){await r.runner().tick();r.advance(10000);}
   assert.equal(r.memory.run.status,'paused');
-  assert.equal(r.memory.run.consecutiveFailures,5);
-  assert.equal(r.memory.run.products[9].status,'pending');
-  assert.deepEqual(r.visits,urls.slice(0,9));
+  assert.equal(r.memory.run.consecutiveFailures,3);
+  assert.equal(r.memory.run.products[7].status,'pending');
+  assert.deepEqual(r.visits,urls.slice(0,7));
   assert.equal(r.captureCalls.length,0);
   const report=exportTakeoverReport(r.memory.run);
   assert.equal(report.accounting.gone,4);
   assert.equal(report.accounting.skipped,0);
-  assert.equal(report.accounting.failed,5);
+  assert.equal(report.accounting.failed,3);
   assert.equal(report.products[1].reason,'gone: HTTP 404');
   assert.equal(report.products[2].reason,'gone: HTTP 410');
   assert.equal(report.products[1].status,'skipped');
@@ -999,19 +999,31 @@ test('Bravissimo queue rejects wrong completion color and unsupported capture po
   }
 });
 
-test('structured validation advances once, survives resume and breaks at five failures', async()=>{
+test('structured validation advances once, survives resume and breaks at three failures', async()=>{
  const urls=Array.from({length:7},(_,i)=>bra+'/'+i);
  const pages=Object.fromEntries(urls.map(url=>[url,{status:0,error:'missing brand',errorCode:'PRODUCT_EVIDENCE_INVALID'}]));
  const r=rig(pages,{}, {verifyResult:{storage:'receiver',status:'missing'}});
  await r.runner().importDiscovery(site,[discoverySource(urls)]); await r.runner().start();
  r.memory.run.loadFailures[urls[0]]=3;
  await r.runner().pause(); await r.runner().resume();
- for(let i=0;i<5;i++){await r.runner().tick();r.advance(10000);}
+ for(let i=0;i<3;i++){await r.runner().tick();r.advance(10000);}
  assert.equal(r.memory.run.status,'paused');
- assert.match(r.memory.run.reason,/5 consecutive.*missing brand/);
- assert.equal(r.memory.run.products.filter(p=>p.status==='failed').length,5);
- assert.equal(r.visits.length,5);
- assert.equal(r.memory.run.products[5].status,'pending');
+ assert.match(r.memory.run.reason,/3 consecutive.*missing brand/);
+ assert.equal(r.memory.run.products.filter(p=>p.status==='failed').length,3);
+ assert.equal(r.visits.length,3);
+ assert.equal(r.memory.run.products[3].status,'pending');
+});
+
+test('three products that each exhaust gallery retries pause the queue',async()=>{
+ const urls=Array.from({length:4},(_,i)=>bra+'/'+i);
+ const pages=Object.fromEntries(urls.map(url=>[url,{status:0,error:'automatic product gallery readiness timeout'}]));
+ const r=rig(pages,{}, {verifyResult:{storage:'receiver',status:'missing'}});
+ await r.runner().importDiscovery(site,[discoverySource(urls)]);await r.runner().start();
+ for(let i=0;i<9;i++){await r.runner().tick();r.advance(10000);}
+ assert.equal(r.memory.run.status,'paused');
+ assert.match(r.memory.run.reason,/3 consecutive.*gallery readiness timeout/);
+ assert.deepEqual(r.memory.run.products.map(p=>p.status),['failed','failed','failed','pending']);
+ assert.equal(r.visits.length,9);
 });
 
 test('reloaded paused 5366-product queue preserves 23 captured rows and resets validation streak on success',async()=>{

@@ -6,6 +6,7 @@
   const KEY_VERSION = 1;
   const MAX_LISTINGS = 1000;
   const MAX_PRODUCTS = 10000;
+  const MAX_CONSECUTIVE_FAILURES = 3;
   const DEFAULT_PACING = Object.freeze({minMs: 9000, maxMs: 12000});
   const LEGACY_INTERVAL_MS = 10000;
 
@@ -470,7 +471,7 @@
         if (gone) item.captureStatus = 'gone';
         run.current = null;
         if (!gone) run.consecutiveFailures = (run.consecutiveFailures || 0) + 1;
-        if (!gone && run.consecutiveFailures >= 5) return interrupt(run, 'paused', `5 consecutive product failures: ${item.reason}`);
+        if (!gone && run.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) return interrupt(run, 'paused', `${MAX_CONSECUTIVE_FAILURES} consecutive product failures: ${item.reason}`);
         await save(run);
         await io.alarm(run.nextNavigationAt);
         return run;
@@ -488,8 +489,8 @@
             return interrupt(run, 'paused', `repeated page load failure at ${url}: ${reason}`);
           item.status = 'failed'; item.reason = `3 page load attempts failed: ${reason}`;
           run.consecutiveFailures = (run.consecutiveFailures || 0) + 1;
-          if (run.consecutiveFailures >= 5)
-            return interrupt(run, 'paused', `5 consecutive product failures: ${item.reason}`);
+          if (run.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES)
+            return interrupt(run, 'paused', `${MAX_CONSECUTIVE_FAILURES} consecutive product failures: ${item.reason}`);
         }
         await save(run);
         await io.alarm(run.nextNavigationAt);
@@ -618,7 +619,7 @@
       if (beforeSave?.status !== 'running' || beforeSave.generation !== run.generation) return beforeSave;
       if (item && item.captureStatus !== 'gone') {
         run.consecutiveFailures = item.status === 'failed' ? (run.consecutiveFailures || 0) + 1 : 0;
-        if (run.consecutiveFailures >= 5) return interrupt(run, 'paused', `5 consecutive product failures: ${item.reason}`);
+        if (run.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) return interrupt(run, 'paused', `${MAX_CONSECUTIVE_FAILURES} consecutive product failures: ${item.reason}`);
       }
       await save(run);
       await io.alarm(run.nextNavigationAt);
