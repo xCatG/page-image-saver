@@ -142,3 +142,14 @@ for (const row of rows) test(`${row.site} applies lingerie-style sleepwear scope
     assert.equal(classifyTakeoverScope({name, category: 'Accessories'}, config).decision, 'exclude', name);
   assert.equal(classifyTakeoverScope({name: 'Midnight Sequin Bra', category: 'Bras'}, config).decision, 'include');
 });
+
+test('a fixed product queue reports missing product markers without inspecting listings', async () => {
+  const {config, sandbox, fields} = loadFixture(rows[0]);
+  delete fields[config.product.pageSelector];
+  let now = 0;
+  sandbox.Date = {now: () => (now += 9000)};
+  await assert.rejects(sandbox.inspectTakeoverPage(config, 'capture-discovery', 'product'),
+    error => error.code === 'PRODUCT_EVIDENCE_INVALID' && /product page marker missing/.test(error.message));
+  await assert.rejects(sandbox.inspectTakeoverPage(config, 'discovery'),
+    /Discovery needs saved listing evidence/);
+});

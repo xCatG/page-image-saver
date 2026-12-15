@@ -8,8 +8,8 @@
   "listing": {"enabled": false, "reason": "Import the fixed queue from the lingerie and swimwear sitemaps."},
   "product": {
     "pathPattern": "^/(?:products/(?:[a-z0-9-]+/)?[a-z0-9-]+|[0-9]+/[a-z0-9-]+/[a-z0-9-]+)/?$",
-    "pageSelector": "#ucProductImages_panMainImages",
-    "allImagesSelector": "#ucProductImages_panMainImages img[id^='image_'][zoom]",
+    "pageSelector": "div[id$='_panMainImages']",
+    "allImagesSelector": "div[id$='_panMainImages'] img[id^='image_'][zoom]",
     "renditionResolver": "pourmoi-webforms",
     "lazyLoad": false
   }
