@@ -105,6 +105,15 @@ def fixture_child():
     denied = os.environ.get("PIS_FIXTURE_DENIED")
     storefront = os.environ.get("PIS_FIXTURE_STOREFRONT")
     page_body, page_images, _ = storefront_cases()[storefront] if storefront else (None, (), None)
+    late = os.environ.get("PIS_FIXTURE_LATE")
+    if late:
+        # Hide the product data, as before hydration. "late" restores it; "never" does not.
+        hidden = page_body.replace('application/ld+json', 'application/x-late').replace('rel="canonical"', 'rel="x-late"')
+        assert hidden != page_body
+        page_body = hidden + ('''<script>setTimeout(() => {
+          document.querySelectorAll('script[type="application/x-late"]').forEach(node => { node.type = 'application/ld+json'; });
+          document.querySelectorAll('link[rel="x-late"]').forEach(node => { node.rel = 'canonical'; });
+        }, 3000)</script>''' if late == "late" else "")
     trace = Path(os.environ["PIS_FIXTURE_TRACE"])
     launch = runner.launch_context
 
@@ -178,6 +187,14 @@ class HeadedTakeoverTest(unittest.TestCase):
             with self.subTest(site=urlsplit(url).hostname):
                 self.run_case("queue", 0, [url], storefront=url)
 
+    def test_late_product_data_is_awaited_and_missing_data_is_explained(self):
+        for url in storefront_cases():
+            if urlsplit(url).hostname not in ("us.panache-lingerie.com", "www.hopeoficial.com.br"):
+                continue
+            for late in ("late", "never"):
+                with self.subTest(site=urlsplit(url).hostname, data=late):
+                    self.run_case("queue", 0 if late == "late" else 1, [url], storefront=url, late=late)
+
     def test_missing_display_exits_one(self):
         with tempfile.TemporaryDirectory(prefix="pis-no-display-") as temp:
             root = Path(temp)
@@ -191,7 +208,7 @@ class HeadedTakeoverTest(unittest.TestCase):
             self.assertIn("no display", (root / "status").read_text())
             print(f"no display exit {proc.returncode} | {(root / 'status').read_text().strip()}", flush=True)
 
-    def run_case(self, kind, expected, visits, denied=None, storefront=None):
+    def run_case(self, kind, expected, visits, denied=None, storefront=None, late=None):
         with tempfile.TemporaryDirectory(prefix="pis-headed-test-") as temp, receiver(
                 Path(temp) / "receiver"
         ) as url:
@@ -232,7 +249,8 @@ class HeadedTakeoverTest(unittest.TestCase):
                        "--queue" if kind == "queue" else "--listing-seeds", str(source),
                        "--max-products", "1" if storefront else "2", "--status-file", str(status), "--log-file", str(log)]
             env = dict(os.environ, PIS_FIXTURE_TRACE=str(trace), PIS_FIXTURE_DENIED=denied or "",
-                       PIS_FIXTURE_TOKEN=TOKEN, PIS_FIXTURE_STOREFRONT=storefront or "")
+                       PIS_FIXTURE_TOKEN=TOKEN, PIS_FIXTURE_STOREFRONT=storefront or "",
+                       PIS_FIXTURE_LATE=late or "")
 
             def run_child():
                 proc = subprocess.run(command, env=env, capture_output=True, text=True, timeout=90)
@@ -251,7 +269,16 @@ class HeadedTakeoverTest(unittest.TestCase):
             )
             observed = [line.split() for line in trace.read_text().splitlines()]
             self.assertEqual([address for _, address in observed], visits)
-            if storefront:
+            if late == "never":
+                self.assertEqual(published, [])
+                failed = json.loads(log.read_text().splitlines()[-1])["failed_products"]
+                self.assertEqual([row["url"] for row in failed], [storefront])
+                self.assertTrue(failed[0]["reason"])
+                self.assertEqual(failed[0]["diagnostic"]["url"], storefront)
+                self.assertIsNone(failed[0]["diagnostic"]["canonical"])
+                self.assertEqual(failed[0]["diagnostic"]["jsonld"], [])
+                print(f"explained failure {failed[0]}", flush=True)
+            elif storefront:
                 _, images, color = storefront_cases()[storefront]
                 self.assertTrue(terminal.startswith("DONE: 1 captured"), terminal)
                 self.assertEqual(len(published), 1)

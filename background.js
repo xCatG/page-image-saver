@@ -58,8 +58,10 @@ function takeoverMessage(tabId, message) {
   return chromeCallback(callback => chrome.tabs.sendMessage(tabId, message, callback)).then(reply => {
     if (!reply?.success) {
       const error = new Error(reply?.error || 'page inspection failed');
-      if (message.action === 'takeoverInspect' && reply?.errorCode === 'PRODUCT_EVIDENCE_INVALID')
+      if (message.action === 'takeoverInspect' && reply?.errorCode === 'PRODUCT_EVIDENCE_INVALID') {
         error.code = reply.errorCode;
+        error.diagnostic = reply.diagnostic;
+      }
       throw error;
     }
     return reply;

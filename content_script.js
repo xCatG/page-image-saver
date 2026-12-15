@@ -2784,31 +2784,44 @@ function takeoverCategoryFromEvidence(breadcrumbCategory = '') {
 }
 
 async function inspectTakeoverPage(config, mode = 'capture', expect = null, challengeOnly = false) {
-  const challengeText = `${document.title} ${document.body?.innerText?.slice(0, 2000) || ''}`;
   const hook = globalThis.PageImageSaverHelpers.siteHooks?.[config.product?.renditionResolver];
   const widget = !challengeOnly && new RegExp(config.product?.pathPattern || '^$').test(window.location.pathname)
     ? hook?.nonChallengeWidget : null;
   const markerSelector = 'iframe[src*="captcha"], .g-recaptcha, [data-sitekey]';
-  const hasChallengeMarker = widget
-    ? Array.from(document.querySelectorAll(markerSelector)).some(node => !(typeof widget === 'function' ? widget(node, config) : node.matches(widget)))
-    : document.querySelector(markerSelector);
-  if (/verify you are human|unusual traffic|access denied|captcha|bot challenge/i.test(challengeText) ||
-      hasChallengeMarker) {
-    return {kind: 'challenge', url: window.location.href};
-  }
+  const challenged = () => {
+    const challengeText = `${document.title} ${document.body?.innerText?.slice(0, 2000) || ''}`;
+    const hasChallengeMarker = widget
+      ? Array.from(document.querySelectorAll(markerSelector)).some(node => !(typeof widget === 'function' ? widget(node, config) : node.matches(widget)))
+      : document.querySelector(markerSelector);
+    return /verify you are human|unusual traffic|access denied|captcha|bot challenge/i.test(challengeText) ||
+      !!hasChallengeMarker;
+  };
+  if (challenged()) return {kind: 'challenge', url: window.location.href};
   // HTTP error documents carry no trustworthy product evidence; inspect only for a challenge.
   if (challengeOnly) return {url: window.location.href};
   const goneReason = expect === 'product' ? takeoverUnavailableChoice(window.location.href) : null;
   if (goneReason) return {kind: 'product', url: window.location.href, documentId: takeoverDocumentId, goneReason};
-  let product = capturePageProduct(config);
-  let productSeen = captureProductSeen(config, product);
-  // A product URL from a fixed queue may still be hydrating at tab "complete"; give it time
-  // before reading the page as a listing (which the runner treats as a structure mismatch).
+  let product, productSeen, evidenceError;
+  const readProduct = () => {
+    productSeen = false; evidenceError = null;
+    try {
+      product = capturePageProduct(config);
+      productSeen = captureProductSeen(config, product);
+    } catch (error) {
+      if (expect !== 'product' || error?.code !== 'PRODUCT_EVIDENCE_INVALID') throw error;
+      evidenceError = error;
+    }
+  };
+  readProduct();
+  // A product URL from a fixed queue may still be hydrating at tab "complete"; give missing or
+  // incomplete evidence time before failing it or reading the page as a listing.
   for (const deadline = Date.now() + 8000; expect === 'product' && !productSeen && Date.now() < deadline;) {
     await new Promise(resolve => setTimeout(resolve, 250));
-    product = capturePageProduct(config);
-    productSeen = captureProductSeen(config, product);
+    // A late challenge must pause the run, never count as a product failure.
+    if (challenged()) return {kind: 'challenge', url: window.location.href};
+    readProduct();
   }
+  if (evidenceError) throw evidenceError;
   if (productSeen) {
     if (mode === 'discovery') throw new Error('Listing discovery needs a listing page');
     if (config?.product?.lazyLoad) {
@@ -3015,14 +3028,35 @@ document.addEventListener('keydown', (event) => {
   openImageSelector();
 }, true);
 
+// Failed pages are not saved, so report enough structure to explain the rejection.
+function takeoverEvidenceDiagnostic() {
+  const text = value => value == null ? null : String(value).slice(0, 300);
+  const jsonld = Array.from(document.querySelectorAll('script[type="application/ld+json"]')).slice(0, 20)
+    .map(node => {
+      try {
+        const data = JSON.parse(node.textContent);
+        return text((Array.isArray(data) ? data : data?.['@graph'] || [data])
+          .map(item => [item?.['@type']].flat().join('+') || 'untyped').join(','));
+      } catch (_) { return 'invalid JSON'; }
+    });
+  return {url: text(window.location.href), title: text(document.title),
+    canonical: text(document.querySelector('link[rel="canonical"]')?.href),
+    lang: text(document.documentElement?.lang), ready_state: document.readyState, jsonld};
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'takeoverInspect') {
     loadCaptureSiteConfig().then(config => {
       if (!config) throw new Error('site config unavailable');
       return inspectTakeoverPage(config, message.mode, message.expect || null, message.challengeOnly === true);
     }).then(page => sendResponse({success: true, page}))
-      .catch(error => sendResponse({success: false, error: String(error?.message || error),
-        errorCode: error?.code === 'PRODUCT_EVIDENCE_INVALID' ? error.code : undefined}));
+      .catch(error => {
+        const invalid = error?.code === 'PRODUCT_EVIDENCE_INVALID';
+        let diagnostic;
+        try { if (invalid) diagnostic = takeoverEvidenceDiagnostic(); } catch (_) { /* Keep the original failure. */ }
+        sendResponse({success: false, error: String(error?.message || error),
+          errorCode: invalid ? error.code : undefined, diagnostic});
+      });
     return true;
   } else if (message.action === 'takeoverDocumentCheck') {
     sendResponse({success: true, documentId: takeoverDocumentId, url: window.location.href});

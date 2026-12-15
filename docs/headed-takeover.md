@@ -31,7 +31,9 @@ The extension controls navigation pacing.
 
 The status file shows the latest line. The JSONL log appends phase, extension
 status and counts when progress changes. During discovery, the denominator is
-the number of listing pages known so far. Keep a separate status and log pair
+the number of listing pages known so far. A run that pauses or ends with gaps
+logs each failed product in `failed_products`, with its reason and, for rejected
+product data, what the page contained. Keep a separate status and log pair
 for each invocation you want to track independently.
 
 - Exit 0 writes `DONE` with receiver-confirmed captures, verified skips, gone

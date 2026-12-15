@@ -63,6 +63,9 @@ class Progress:
             for key in ("reason", "last_product_error"):
                 if details.get(key):
                     details[key] = details[key].replace(self.token, "[redacted]")
+            if details.get("failed_products"):
+                details["failed_products"] = json.loads(
+                    json.dumps(details["failed_products"]).replace(self.token, "[redacted]"))
         line = " ".join(line.splitlines())
         event = {"status": line, **details}
         if event == self.previous:
@@ -195,10 +198,12 @@ def monitor(page, reply, progress):
         else:
             reason = run.get("reason") or f"extension status {state}"
             paused = state == "paused"
-            failure = next((row.get("reason") for row in reversed(run["products"])
-                            if row["status"] == "failed"), None)
-            if failure:
-                details["last_product_error"] = failure
+            failures = [{key: row[key] for key in ("url", "reason", "diagnostic") if row.get(key)}
+                        for row in run["products"] if row["status"] == "failed"]
+            if failures:
+                if failures[-1].get("reason"):
+                    details["last_product_error"] = failures[-1]["reason"]
+                details["failed_products"] = failures
             progress.write(f'{"PAUSED" if paused else "ERROR"}: {reason}', reason=reason, **details)
             return 3 if paused else 1
         page.wait_for_timeout(1000)

@@ -424,7 +424,8 @@
       await io.alarm(io.now() + 30000); // Repeating alarm revives a terminated MV3 worker.
       let page;
       try { page = await io.load(url, {expect: listingUrl ? 'listing' : 'product'}); }
-      catch (error) { page = {status: 0, error: String(error?.message || error), errorCode: error?.code}; }
+      catch (error) { page = {status: 0, error: String(error?.message || error), errorCode: error?.code,
+        diagnostic: error?.diagnostic}; }
       const afterLoad = await read();
       if (afterLoad?.status !== 'running' || afterLoad.generation !== run.generation) return afterLoad;
       if (page?.status === 403 || page?.status === 429 || page?.kind === 'challenge' ||
@@ -439,6 +440,7 @@
         if (gone) deadProductReason = `gone: HTTP ${page.status}`;
       } else if (item && page?.errorCode === 'PRODUCT_EVIDENCE_INVALID') {
         deadProductReason = page.error;
+        if (page.diagnostic) item.diagnostic = page.diagnostic;
       } else if (item && page?.url) {
         try {
           const actual = canonical(page.url, run.domain);
