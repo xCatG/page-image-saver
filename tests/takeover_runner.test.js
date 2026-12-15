@@ -1194,3 +1194,47 @@ test('v1 capture export omits internal recovery metadata without mutating saved 
       gone:0,failed:0,pending:0,exportedUnverified:0}});
   assert.deepEqual(run,saved);
 });
+
+test('a scoped-empty listing can finish a seed after a verified pager check', async () => {
+  const firstPage = {kind: 'listing', url: first, products: [bra], next: null,
+    end: {type: 'page-count', current: 1, total: 1}};
+  const emptyPage = {...firstPage, url: second, products: [], filteredEmpty: true};
+  for (const [page, status] of [
+    [emptyPage, 'complete'],
+    [{...emptyPage, filteredEmpty: false}, 'discovery_incomplete'],
+    [{...emptyPage, end: null}, 'discovery_incomplete']
+  ]) {
+    const run = rig({[first]: firstPage, [second]: page});
+    await run.runner().importDiscovery(site, [seedSource([first, second])]);
+    await run.runner().start();
+    for (let i = 0; i < 3; i++) {
+      await run.runner().tick();
+      run.advance(12000);
+    }
+    assert.equal(run.memory.run.status, status);
+    assert.deepEqual(run.visits, [first, second]);
+    if (status === 'complete') {
+      const report = exportTakeoverReport(run.memory.run);
+      assert.deepEqual(report.totals, {listing_pages: 2, product_urls: 1});
+      assert.deepEqual(report.listings[1].products, []);
+      assert.equal(report.listings[1].end_check.passed, true);
+    }
+  }
+});
+
+test('Ewa fixed queues skip a PDP with swim category evidence before capture', async () => {
+  const config = require('../site_config/www.ewa-michalak.pl.json');
+  const url = 'https://' + config.domain + '/product-eng-2095-Bikini-Briefs.html';
+  const product = {name: 'Bikini Briefs', category: 'Swimwear'};
+  const run = rig({[url]: {kind: 'product', url, product, colorLinks: []}}, {},
+    {verifyResult: {storage: 'receiver', status: 'missing'}});
+  const source = discoverySource([url]);
+  source.report.site = config.domain;
+  source.report.listings[0].url = source.report.listings[0].final_url =
+    'https://' + config.domain + '/eng_m_BRIEFS_All-Briefs-203.html';
+  await run.runner().importDiscovery(config, [source]);
+  await run.runner().start();
+  await run.runner().tick();
+  assert.equal(run.memory.run.products[0].status, 'excluded');
+  assert.deepEqual(run.captureCalls, []);
+});
