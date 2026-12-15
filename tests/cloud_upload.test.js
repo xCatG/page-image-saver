@@ -87,6 +87,33 @@ test('HTTP errors and redirect responses cause no automatic repeats or credentia
   assert.equal(calls.mock.callCount(), 15);
 });
 
+test('the PUT deadline aborts stalled S3, R2 key, and R2 bearer uploads', {timeout: 3000}, async t => {
+  const {putCloudObject} = await import('../cloud_upload.mjs');
+  let controller;
+  let markStarted;
+  const timeout = t.mock.method(AbortSignal, 'timeout', ms => {
+    assert.equal(ms, 25000);
+    controller = new AbortController();
+    return controller.signal;
+  });
+  const fetch = t.mock.method(globalThis, 'fetch', (request, init) => new Promise((resolve, reject) => {
+    const signal = init?.signal || request.signal;
+    signal.addEventListener('abort', () => reject(signal.reason), {once: true});
+    markStarted(signal);
+  }));
+  for (const settings of [config, {...config, useS3: false}, tokenConfig]) {
+    const started = new Promise(resolve => { markStarted = resolve; });
+    const upload = putCloudObject(blob, 'stalled.png', {}, {}, settings);
+    const rejected = assert.rejects(upload, {message: (settings.useS3 ? 'S3' : 'R2') + ' upload request timed out'});
+    const signal = await started;
+    controller.abort();
+    await rejected;
+    assert.equal(signal.aborted, true);
+  }
+  assert.equal(timeout.mock.callCount(), 3);
+  assert.equal(fetch.mock.callCount(), 3);
+});
+
 const background = fs.readFileSync(require.resolve('../background.js'), 'utf8');
 function queueWorker(failedUploads = []) {
   const calls = [];
@@ -193,6 +220,47 @@ test('coalesces retry clicks and retains concurrent appends while rewriting lega
     /old-|fixture-token|fixture-key|fixture-r2-key|accessKeyId|secretAccessKey|apiToken/);
 });
 
+test('manual retry yields after its current batch to a waiting normal save', async () => {
+  const entries = ['one', 'two', 'three', 'four', 'five'].map(name =>
+    ({...legacyEntry(), filename: name + '.png'}));
+  const worker = queueWorker(entries);
+  const {sandbox} = worker;
+  sandbox.CONFIG = sandbox.currentSettings = tokenConfig;
+  const attempts = [];
+  let markStarted;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  let releaseBatch;
+  const pending = new Promise(resolve => { releaseBatch = resolve; });
+  sandbox.putCloudObject = async (_body, path) => {
+    attempts.push(path);
+    if (path === 'images/one.png' && attempts.length === 1) {
+      markStarted();
+      await pending;
+      throw new Error('fixture PUT failure');
+    }
+    return {success: true};
+  };
+
+  const retrying = sandbox.retryFailedUploads();
+  await started;
+  const saving = sandbox.uploadToStorage(blob, 'new.png', {}, {});
+  assert.equal(sandbox.retryFailedUploads(), retrying);
+  releaseBatch();
+  const [, result] = await Promise.all([retrying, saving]);
+  assert.equal(result.success, true);
+  assert.deepEqual(attempts, ['images/one.png', 'images/two.png', 'images/three.png', 'images/new.png']);
+  assert.deepEqual(worker.entries().map(entry => [entry.filename, entry.retryCount, entry.dataUrl]), [
+    ['one.png', 2, entries[0].dataUrl],
+    ['four.png', 1, entries[3].dataUrl],
+    ['five.png', 1, entries[4].dataUrl]
+  ]);
+  assert.match(worker.notices.at(-1).message, /2 succeeded, 1 failed, 0 need matching cloud settings\. 3 still queued\. 2 deferred/);
+
+  await sandbox.retryFailedUploads();
+  assert.deepEqual(attempts.slice(4), ['images/one.png', 'images/four.png', 'images/five.png']);
+  assert.deepEqual(worker.entries(), []);
+});
+
 test('handles queue read, write and settings errors and releases serialization after each failure', async () => {
   const worker = queueWorker([legacyEntry()]);
   const {sandbox, errors} = worker;
@@ -297,16 +365,27 @@ test('an over-quota append reports the missing retry and keeps the existing queu
   assert.match(worker.notices.at(-1).message, /not queued for retry/i);
 });
 
-test('an over-quota replacement that fails its PUT restores the previous queued payload', async () => {
+test('a committed replacement with a lost PUT reply cannot be overwritten by a stale retry', async () => {
   const worker = queueWorker();
   const {sandbox} = worker;
   await sandbox.uploadToStorage(blob, 'one.png', {}, {});
+  await sandbox.uploadToStorage(blob, 'two.png', {}, {});
   const queued = structuredClone(worker.entries());
   worker.errors.quota = Buffer.byteLength(JSON.stringify({failedUploads: queued}));
-  const result = await sandbox.uploadToStorage(new Blob(['larger replacement']), 'one.png', {}, {});
+  const remote = new Map();
+  const replacement = 'larger replacement'.repeat(20);
+  sandbox.putCloudObject = async (payload, path) => {
+    remote.set(path, await payload.text());
+    if (path === 'images/one.png') throw new Error('PUT response lost');
+  };
+  const result = await sandbox.uploadToStorage(new Blob([replacement]), 'one.png', {}, {});
   assert.equal(result.success, false);
   assert.match(result.error, /storage is full.*not queued for retry/i);
-  assert.deepEqual(worker.entries(), queued);
+  assert.deepEqual(worker.entries(), [queued[1]]);
+  await sandbox.retryFailedUploads();
+  assert.equal(remote.get('images/one.png'), replacement);
+  assert.equal(remote.get('images/two.png'), 'image');
+  assert.deepEqual(worker.entries(), []);
 });
 
 test('holds saved uploads when current credentials are for a different destination or access mode', async () => {

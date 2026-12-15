@@ -46,7 +46,13 @@ for each invocation you want to track independently.
   that profile for inspection and use a fresh dedicated profile when ready to
   start a new run.
 
-Run the offline headed browser tests from the extension checkout with
-`uv run --offline --with playwright python tests/headed_takeover_browser.py -v`.
-The tests route storefront pages and images to fixtures and publish to a loopback
-receiver stub.
+Run the offline browser tests from the extension checkout in a graphical session
+with cached Playwright Chromium. The tests route storefront pages and images to
+fixtures and publish to the real `lingerie_trends` receiver on loopback, using a
+temporary capture directory. They require Pillow and a sibling `lingerie_trends`
+checkout. Set `LINGERIE_TRENDS_ROOT` to the receiver checkout path when it is
+elsewhere.
+
+```bash
+uv run --offline --with playwright --with pillow python tests/headed_takeover_browser.py -v
+```

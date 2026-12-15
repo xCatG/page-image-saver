@@ -4,13 +4,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Build Commands
 
-- `npm run package` - Create a distribution zip in `dist/` (zips manifest.json, *.js, *.md, icons/*.svg)
+- `npm test` runs the Node.js tests.
+- `npm run package` creates `dist/page-image-saver.zip`. Its explicit file list
+  in `package.json` includes the manifest, runtime scripts, settings page, PNG
+  icons, and site configs. Add new runtime modules to that list.
 
 ## Extension Loading/Testing
 
 1. Navigate to `chrome://extensions/`, enable Developer mode
 2. Click "Load unpacked" and select the extension directory
-3. Test with `test-page.html` (open in browser) using Alt+Shift+I to trigger image discovery
+3. Test image discovery with the toolbar button or Alt+Shift+P.
 
 No build step is required — the extension runs directly from source files.
 
@@ -22,10 +25,13 @@ This is a **Chrome Manifest V3 extension** with no bundler or build pipeline. Al
 
 | File | Context | Role |
 |------|---------|------|
-| `background.js` | Service worker | Upload orchestration, context menus, keyboard shortcuts, webRequest monitoring |
-| `content_script.js` | Injected into every page | UI sidebar, image discovery, filtering, thumbnail rendering |
-| `screenshot.js` | Web-accessible resource, injected on demand | Full-page screenshot capture (canvas stitching) |
-| `settings.js` + `settings.html` | Extension options page | Credentials config for S3/R2 |
+| `background.js` | Module service worker | Storage and capture orchestration, take-over, context menus, keyboard shortcuts, and webRequest monitoring |
+| `extension_helpers.js` | Worker, content scripts, and options page | Shared capture, gallery, and settings helpers, including receiver field validation |
+| `receiver_transport.js` | Worker import | Receiver connection probe, verification, and capture publication |
+| `takeover_runner.js` | Worker import | Catalog take-over state machine |
+| `content_script.js` | HTTP and HTTPS pages | Image discovery and selection, screenshot UI, and catalog capture panel |
+| `screenshot.js` | HTTP and HTTPS pages | Full-page screenshot capture by stitching viewport images on a canvas |
+| `settings.js` + `settings.html` | Extension options page | Downloads, local receiver, and S3/R2 settings |
 
 ### Message Flow
 
@@ -41,9 +47,10 @@ User action (click/keyboard)
 ```
 
 Key message actions handled in `background.js`:
-- `saveImages` — upload selected images to configured storage
+- `saveImages` — save selected images to the configured destination
 - `captureVisibleTab` / `processScreenshot` — screenshot pipeline
-- `testConnection` — credential validation from settings page
+- `captureProductLocal` — publish a product capture to the receiver or export it to Downloads
+- `testReceiverConnection` — probe the receiver using the values currently in the settings form
 
 ### Dynamic Image Discovery
 
@@ -51,13 +58,14 @@ Key message actions handled in `background.js`:
 
 Deduplication: `discoveredUrls` (Set) prevents duplicate discovery; `alreadyUploadedUrls` (Set) prevents re-uploading across paginated pages within a session.
 
-### AWS SDK Loading
-
-The AWS SDK (`@aws-sdk/client-s3`, `@aws-sdk/s3-request-presigner`) is loaded via **dynamic `import()` from CDN** at upload time — not bundled. This avoids extension size limits but requires network access on first upload.
-
 ### Storage
 
-All credentials and settings are persisted via `chrome.storage.sync`. Domain-specific size filters are stored under the `domainSizeFilters` key.
+The worker handles S3/R2 uploads and local product capture. Chrome extension
+storage syncs preferences under `imageUploaderSettings`. The worker stores
+credentials in `chrome.storage.local` under `imageUploaderCredentials`.
+Cloud uploads use `cloud_upload.mjs` and the packaged aws4fetch signer. Domain size filters and ignored image
+URLs sync under `domainSizeFilters` and `ignoredImageUrls`. Take-over state and
+failure records live in `chrome.storage.local`.
 
 ### Backend Examples
 

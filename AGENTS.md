@@ -5,8 +5,13 @@ The manifest public key fixes the unpacked ID; the private packing key is stored
 It feeds the local `lingerie_trends` catalog archive (~/src/lingerie_trends); see that repo's AGENTS.md.
 
 For the headed Linux runner, see [the take-over recipe](docs/headed-takeover.md).
-Run its loopback-only browser tests with
-`uv run --offline --with playwright python tests/headed_takeover_browser.py -v` from a graphical session.
+Run its browser tests from a graphical session with cached Chromium and a sibling
+`lingerie_trends` checkout. Set `LINGERIE_TRENDS_ROOT` to the receiver checkout when
+using a worktree elsewhere. The tests use the real receiver on loopback.
+`uv run --offline --with playwright --with pillow python tests/headed_takeover_browser.py -v`
+
+See [the hardening handoff](docs/hardening-handoff.md) for the complete browser suite and credential migration checks.
+Set `PYTHONPATH` to the same checkout as `LINGERIE_TRENDS_ROOT` for the Bravissimo export validator.
 
 ## Catalog collection: settled policy
 

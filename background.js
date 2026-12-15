@@ -1,4 +1,5 @@
 import './extension_helpers.js';
+import './receiver_transport.js';
 import './takeover_runner.js';
 import {putCloudObject} from './cloud_upload.mjs';
 
@@ -156,6 +157,7 @@ const takeoverIo = {
     setTimeout(() => { void tickAfterSettingsReady().catch(console.error); }, Math.max(0, when - Date.now()));
   },
   clearAlarm: async () => chrome.alarms.clear(TAKEOVER_ALARM),
+  checkReceiver: mode => checkTakeoverReceiver(mode, CONFIG.receiver),
   load: async (url, options = {}) => {
     const old = await chromeCallback(callback => chrome.storage.local.get('catalogTakeoverTabId', callback));
     let tab = null;
@@ -196,7 +198,7 @@ const takeoverIo = {
     await requireSettingsReady();
     if (CONFIG.receiver?.enabled !== true) throw new Error('local receiver is unavailable for verification');
     const receiver = requireReceiverCredentials(CONFIG.receiver);
-    return globalThis.PageImageSaverHelpers.captureWithReceiver({identity}, receiver,
+    return globalThis.PageImageSaverReceiverTransport.captureWithReceiver({identity}, receiver,
       {fetch: (...args) => fetch(...args), verifyOnly: true});
   }
 };
@@ -224,6 +226,7 @@ function recoverTakeover() {
 }
 async function tickAfterSettingsReady() {
   await recoverTakeover();
+  await requireSettingsReady();
   return takeoverRunner.tick();
 }
 
@@ -284,7 +287,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // Probe unsaved options in the same worker context as real captures.
   if (message.action === 'testReceiverConnection') {
     if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('settings.html')) return false;
-    globalThis.PageImageSaverHelpers.testReceiverConnection(message.receiver, {
+    globalThis.PageImageSaverReceiverTransport.testReceiverConnection(message.receiver, {
       origin: `chrome-extension://${chrome.runtime.id}`
     }).then(sendResponse, () => sendResponse({success: false, message: 'Receiver test failed.'}));
     return true;
@@ -456,7 +459,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     const receiver = CONFIG.receiver;
     return receiver?.enabled === true
-      ? helpers.captureWithReceiver(message.payload, requireReceiverCredentials(receiver), {
+      ? globalThis.PageImageSaverReceiverTransport.captureWithReceiver(message.payload, requireReceiverCredentials(receiver), {
         fetch: async (url, options) => {
           await assertCaptureAuthority();
           if (binding && url.endsWith('/v1/completion')) trackTakeoverPublication(save);
@@ -791,7 +794,7 @@ chrome.action.onClicked.addListener(tab => {
         // Inject content script manually
         chrome.scripting.executeScript({
           target: {tabId: tab.id},
-          files: ['extension_helpers.js', 'html2canvas.min.js', 'screenshot.js', 'content_script.js']
+          files: ['extension_helpers.js', 'screenshot.js', 'content_script.js']
         }).then(() => {
           // Wait a moment for the script to initialize
           setTimeout(() => {
@@ -845,7 +848,7 @@ chrome.commands.onCommand.addListener(command => {
             // Inject content script manually
             chrome.scripting.executeScript({
               target: {tabId: tab.id},
-              files: ['extension_helpers.js', 'html2canvas.min.js', 'screenshot.js', 'content_script.js']
+              files: ['extension_helpers.js', 'screenshot.js', 'content_script.js']
             }).then(() => {
               // Wait a moment for script to initialize
               setTimeout(() => {
@@ -1208,7 +1211,9 @@ function handleMediaMessage(message, sender, sendResponse) {
         // Filter successful results
         const successfulResults = results.filter(r => r.status === 'fulfilled' && r.value?.success)
           .map(r => r.value);
-        const saveError = results.find(r => r.status === 'rejected')?.reason?.message;
+        const saveError = results.find(r => r.status === 'fulfilled' && !r.value?.success && r.value?.error)
+          ?.value.error || results.find(r => r.status === 'rejected')?.reason?.message ||
+          'Failed to save screenshot';
         console.log('Successful operations:', successfulResults.length);
         
         try {
@@ -1220,7 +1225,7 @@ function handleMediaMessage(message, sender, sendResponse) {
           } else {
             sendResponse({
               success: false,
-              error: saveError || 'Failed to save screenshot'
+              error: saveError
             });
           }
         } catch (responseError) {
@@ -1240,7 +1245,7 @@ function handleMediaMessage(message, sender, sendResponse) {
               type: 'basic',
               iconUrl: 'icons/48.png',
               title: 'Screenshot Error',
-              message: 'Failed to save screenshot. Please check settings.',
+              message: saveError,
               priority: 2
             });
           }
@@ -1892,17 +1897,17 @@ const CLOUD_RETRY_DEFAULTS = {enabled: true, showNotification: true, maxRetries:
 // as a result so the caller can still report its local downloads.
 async function uploadToStorage(blob, filename, imageInfo, sourceInfo, domain = '') {
   const settings = CONFIG;
+  waitingNormalUploads++;
   return withRetryQueue(async () => {
+    waitingNormalUploads--;
     const upload = {filename, imageInfo, sourceInfo, settings, domain};
     const key = retryKey(upload);
     let queue;
-    let previousEntries;
     try {
       ({queue} = await readRetryQueue());
       // Persist retirement before the PUT so a failed storage write or worker
       // restart cannot replay stale bytes over a successful replacement.
       if (queue.has(key)) {
-        previousEntries = [...queue.values()];
         queue.delete(key);
         await writeRetryQueue(queue.values());
       }
@@ -1922,16 +1927,9 @@ async function uploadToStorage(blob, filename, imageInfo, sourceInfo, domain = '
         await appendFailedUpload(queue, blob, upload);
       } catch (storageError) {
         const quota = /quota/i.test(storageError.message);
-        let message = quota
+        const message = quota
           ? 'Cloud upload failed. Browser storage is full, so this upload was not queued for retry.'
           : 'Cloud upload failed. Could not store the upload for retry.';
-        if (previousEntries) {
-          try {
-            await writeRetryQueue(previousEntries);
-          } catch {
-            message += ' The earlier retry entry could not be restored.';
-          }
-        }
         retryNotice(quota ? 'Cloud Retry Storage Full' : 'Cloud Retry Save Failed', message);
         return {success: false, error: message};
       }
@@ -1973,6 +1971,7 @@ function isConfigValid(settings = CONFIG) {
 
 let retryQueueTail = Promise.resolve();
 let activeRetry;
+let waitingNormalUploads = 0;
 
 function withRetryQueue(operation) {
   const result = retryQueueTail.then(operation);
@@ -2080,8 +2079,10 @@ function retryFailedUploads() {
     let failed = 0;
     let unavailable = 0;
     const batchSize = 3;
-    for (let i = 0; i < entries.length; i += batchSize) {
-      const results = await Promise.all(entries.slice(i, i + batchSize).map(async entry => {
+    let next = 0;
+    while (next < entries.length) {
+      const batch = entries.slice(next, next + batchSize);
+      const results = await Promise.all(batch.map(async entry => {
         if (!hasCredentials || retryScope(entry.settings) !== currentScope) {
           unavailable++;
           return entry;
@@ -2101,10 +2102,15 @@ function retryFailedUploads() {
         return null;
       }));
       stillFailed.push(...results.filter(Boolean));
+      next += batch.length;
+      if (waitingNormalUploads > 0) break;
     }
+    const deferred = entries.slice(next);
+    stillFailed.push(...deferred);
     await writeRetryQueue(stillFailed);
     retryNotice('Retry Uploads Complete',
-      `${succeeded} succeeded, ${failed} failed, ${unavailable} need matching cloud settings. ${stillFailed.length} still queued.`);
+      `${succeeded} succeeded, ${failed} failed, ${unavailable} need matching cloud settings. ${stillFailed.length} still queued.` +
+      (deferred.length ? ` ${deferred.length} deferred to let pending saves proceed.` : ''));
   }).catch(() => {
     retryNotice('Retry Error', 'Could not load settings or update the failed upload queue.');
   }).finally(() => {

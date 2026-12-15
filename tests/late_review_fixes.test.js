@@ -41,7 +41,7 @@ for (const route of ['toolbar', 'keyboard']) {
     else bridge.commands[0]('find_images');
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(JSON.parse(JSON.stringify(bridge.injected)), [
-      ['extension_helpers.js', 'html2canvas.min.js', 'screenshot.js', 'content_script.js']
+      ['extension_helpers.js', 'screenshot.js', 'content_script.js']
     ]);
   });
 }

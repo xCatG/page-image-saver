@@ -14,6 +14,8 @@ function bridge(status = 'running') {
   const createdTabs = [];
   const scheduled = [];
   const alarms = [];
+  const clearedAlarms = [];
+  const notices = [];
   const runtimeMessages = [];
   const requests = [];
   const errors = [];
@@ -36,7 +38,8 @@ function bridge(status = 'running') {
       lastError: null, onMessage: event(runtimeMessages),
       onInstalled: event(installed), onStartup: event(startup)},
     webRequest: {onCompleted: passive(), onBeforeRedirect: passive(), onErrorOccurred: passive()},
-    alarms: {onAlarm: event(alarms), create(name, options) {scheduled.push({name,options});}, clear() {}},
+    alarms: {onAlarm: event(alarms), create(name, options) {scheduled.push({name,options});},
+      clear(name) {clearedAlarms.push(name);}},
     storage: {
       sync: {
         get(_key, callback) {
@@ -50,7 +53,7 @@ function bridge(status = 'running') {
       session: {get(_key, callback) { callback({}); }},
       onChanged: event(settingsChanges)
     },
-    notifications: {create() {}},
+    notifications: {create(notice) {notices.push(notice);}},
     contextMenus: {removeAll(callback) { callback(); }, create() {}, onClicked: passive()},
     action: {onClicked: passive()}, commands: {onCommand: passive()},
     scripting: {executeScript: async () => []},
@@ -61,9 +64,11 @@ function bridge(status = 'running') {
       query() {}, captureVisibleTab() {}},
     downloads: {search(_query, callback) { callback([]); }}
   };
-  const sandbox = {chrome, URL, Date, Promise, Blob, Uint8Array, ArrayBuffer,
+  const sandbox = {chrome, URL, Date, Promise, Blob, Uint8Array, ArrayBuffer, atob, btoa,
+    putCloudObject: async () => { throw new Error('S3 upload request failed'); },
     navigator: {userAgent: 'Chrome'},
     PageImageSaverHelpers: require('../extension_helpers.js'),
+    PageImageSaverReceiverTransport: require('../receiver_transport.js'),
     PageImageSaverTakeover: require('../takeover_runner.js'),
     fetch: async url => {
       requests.push(url);
@@ -76,11 +81,13 @@ function bridge(status = 'running') {
   sandbox.globalThis = sandbox;
   const source = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8')
     .replace("import './extension_helpers.js';", '')
+    .replace("import './receiver_transport.js';", '')
     .replace("import './takeover_runner.js';", '')
     .replace("import {putCloudObject} from './cloud_upload.mjs';", '');
   vm.runInNewContext(source, sandbox, {filename: 'background.js'});
   const flush = () => new Promise(resolve => setImmediate(resolve));
   return {chrome, stored, startup, installed, scheduled, alarms, requests, errors, flush, settingsChanges, createdTabs,
+    clearedAlarms, notices,
     send(message, sender = {tab: {id: 8}}) {
       return new Promise(resolve => {
         for (const listener of runtimeMessages) {
@@ -94,8 +101,8 @@ function bridge(status = 'running') {
         identity: {domain: 'shop.example.test', product_url: productUrl,
           color_key: 'url', selected_color: null}}});
     },
-    loadSettings(receiverSettings = receiver) {
-      synced = {imageUploaderSettings: {receiver: receiverSettings}};
+    loadSettings(receiverSettings = receiver, preferences = {}) {
+      synced = {imageUploaderSettings: {...preferences, receiver: receiverSettings}};
       if (syncLoaded) settingsChanges[0]({imageUploaderSettings: {newValue: synced.imageUploaderSettings}}, 'sync');
       else {
         syncLoaded = true;
@@ -194,6 +201,77 @@ for(const status of ['running','paused'])test(`worker boot ${status} pending que
   assert.equal(b.stored.catalogTakeoverRun.status,'paused');
   assert.match(b.stored.catalogTakeoverRun.reason,/fixture stopped after navigation/);
  } else assert.equal(b.stored.catalogTakeoverRun.status,'paused');
+});
+
+for (const trigger of ['worker boot', 'alarm']) {
+  test(`${trigger} pauses saved capture before navigation when the receiver token is missing`, async () => {
+    const b = bridge(trigger === 'alarm' ? 'paused' : 'running');
+    await b.flush();
+    if (trigger === 'alarm') {
+      b.loadSettings();
+      await b.flush();
+    }
+    const pending = {url: productUrl, status: 'pending'};
+    Object.assign(b.stored.catalogTakeoverRun, {status: 'running', mode: 'capture',
+      products: [pending], consecutiveFailures: 1});
+    if (trigger === 'alarm') {
+      const oldValue = b.stored.imageUploaderCredentials;
+      b.stored.imageUploaderCredentials = undefined;
+      b.settingsChanges[0]({imageUploaderCredentials: {oldValue}}, 'local');
+      b.alarms[0]({name: 'catalog-takeover-step'});
+    } else {
+      b.loadSettings({enabled: true, url: receiver.url});
+    }
+    await b.flush();
+    const run = b.stored.catalogTakeoverRun;
+    assert.equal(run.status, 'paused');
+    assert.match(run.reason, /enter a valid receiver token.*extension settings on this device/i);
+    assert.deepEqual(run.products, [{url: productUrl, status: 'pending'}]);
+    assert.equal(run.consecutiveFailures, 1);
+    assert.deepEqual(b.createdTabs, []);
+    assert.deepEqual(b.requests, []);
+    assert.deepEqual(b.clearedAlarms, ['catalog-takeover-step']);
+    assert.equal(b.notices[0].message, run.reason);
+    assert.deepEqual(b.errors, []);
+  });
+}
+
+for (const mode of ['discovery', 'capture-discovery']) {
+  test(`worker boot can navigate a saved ${mode} run without receiver credentials`, async () => {
+    const b = bridge();
+    Object.assign(b.stored.catalogTakeoverRun, {mode, products: [{url: productUrl, status: 'pending'}]});
+    const listing = 'https://shop.example.test/listing';
+    if (mode === 'discovery') b.stored.catalogTakeoverRun.listings.queue = [listing];
+    await b.flush();
+    b.loadSettings({enabled: mode === 'discovery', url: receiver.url});
+    await b.flush();
+    assert.equal(b.createdTabs.length, 1);
+    assert.equal(b.createdTabs[0].url, mode === 'discovery' ? listing : productUrl);
+    assert.deepEqual(b.requests, []);
+    assert.deepEqual(b.errors, []);
+  });
+}
+
+test('cloud-only screenshot reports when quota prevents a retry from being queued', async () => {
+  const b = bridge('paused');
+  b.stored.imageUploaderCredentials = {credentials: {s3: {
+    accessKeyId: 'fixture-key', secretAccessKey: 'fixture-secret'}}};
+  const set = b.chrome.storage.local.set;
+  b.chrome.storage.local.set = (value, callback) => {
+    if (!('failedUploads' in value)) return set(value, callback);
+    b.chrome.runtime.lastError = {message: 'QUOTA_BYTES quota exceeded'};
+    callback();
+    b.chrome.runtime.lastError = null;
+  };
+  await b.flush();
+  b.loadSettings(receiver, {useS3: true, s3: {bucketName: 'fixture-bucket'},
+    local: {enabled: false}});
+  const response = await b.send({action: 'processScreenshot', filename: 'screenshot.png',
+    screenshot: 'data:image/png;base64,YQ=='});
+  assert.equal(response.success, false);
+  assert.match(response.error, /storage is full.*not queued for retry/i);
+  assert.equal(b.notices[0].message, response.error);
+  assert.deepEqual(b.createdTabs, []);
 });
 
 for (const action of ['saveImages', 'processScreenshot']) {

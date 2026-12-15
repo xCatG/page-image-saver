@@ -26,11 +26,11 @@ A Chrome extension to find and save images from web pages to your S3 or R2 stora
 4. Click "Load unpacked" and select the extension directory
 5. The extension icon should appear in your toolbar
 
+The extension runs directly from source. To distribute it, run
+`npm run package` and unzip `dist/page-image-saver.zip` before loading it
+as an unpacked extension.
+
 ### Local product/color capture for lingerie_trends
-
-For the Milestone 1 integration, load this exact unpacked directory in `chrome://extensions/`:
-
-`/home/yenchi/src/lingerie_trends/.worktrees/page-image-saver-capture`
 
 On a product page, press Alt+Shift+P or click the toolbar button. Select product images, choose **Capture Product Locally**, set the color identity policy and scope, then capture. Use **Color on this URL** for in-place swatches or **Each color has its own URL** only when the site really uses separate URLs. You may choose site product selectors when a packaged `site_config/<domain>.json` exists; otherwise select images by checkbox. In-place swatch changes wait for both the color and gallery to update, in either order. If no page or panel color is available, a stable gallery provides an unresolved color identity for the import to fill in. If you intentionally change only the checked images for the *same* color, check the one-capture **I changed only the image selection, not the product/color** confirmation; it resets immediately and never applies to automatic capture. Reopen the panel after a swatch change when using selected checkboxes. The optional site auto-capture toggle waits briefly for asynchronously rendered product galleries on pages you visit, records/notifies a recognized-product timeout, and never navigates the catalog.
 
@@ -43,6 +43,11 @@ The extension includes a Settings page where you can configure your storage cred
 1. Click on the extension icon in your toolbar
 2. Right-click and select "Settings" from the context menu (or go to Chrome's extension settings and click "Options")
 3. Configure your preferred storage option:
+
+Chrome syncs preferences. Enter cloud keys and the receiver token on each device.
+On upgrade, the first profile with legacy credentials copies them locally and clears
+them from Sync. Other profiles may prompt for credentials again. See the
+[upgrade and verification notes](docs/hardening-handoff.md).
 
 ### AWS S3 Configuration
 
@@ -144,12 +149,13 @@ For Cloudflare R2:
 
 ## Security Notes
 
-- Your credentials are stored securely in Chrome's storage sync API
-- The extension uses ESM imports from CDNs for the AWS SDK modules to reduce the extension size
+- Chrome extension storage holds the values you enter in Settings, including credentials
 - Make sure your bucket policies and permissions are properly configured
 - Consider using dedicated API keys with minimal permissions for this extension
 
 ## Testing
+
+Run the Node.js suite with `npm test`.
 
 Included in this repository is a `test-page.html` file that contains various types of images for testing the extension. To use it:
 

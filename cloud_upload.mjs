@@ -1,5 +1,7 @@
 import {AwsClient} from './vendor/aws4fetch.esm.mjs';
 
+const PUT_TIMEOUT_MS = 25000;
+
 function encodeSegment(value) {
   return encodeURIComponent(value).replace(/[!'()*]/g, char =>
     '%' + char.charCodeAt(0).toString(16).toUpperCase());
@@ -76,6 +78,8 @@ export async function putCloudObject(blob, path, image, source, settings) {
     publicUrl = 'https://' + bucketName + '.' + host + '/' + encodedPath;
   }
 
+  const signal = AbortSignal.timeout(PUT_TIMEOUT_MS);
+  init.signal = signal;
   let response;
   try {
     if (useToken) {
@@ -85,6 +89,7 @@ export async function putCloudObject(blob, path, image, source, settings) {
       response = await client.fetch(endpoint, init);
     }
   } catch {
+    if (signal.aborted) throw new Error(provider + ' upload request timed out');
     throw new Error(provider + ' upload request failed');
   }
   if (response.redirected || response.type === 'opaqueredirect' ||

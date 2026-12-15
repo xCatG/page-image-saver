@@ -382,7 +382,7 @@ async function integratedAuto(stage) {
     PageImageSaverTakeover: {createTakeoverRunner() {
       return {read: async () => stored.catalogTakeoverRun};
     }},
-    PageImageSaverHelpers: {captureWithReceiver: async (_payload, _settings, io) => {
+    PageImageSaverReceiverTransport: {captureWithReceiver: async (_payload, _settings, io) => {
       await io.fetchImage('https://shop.example.test/bra.png');
       return {storage: 'receiver', status: 'published'};
     }},
@@ -395,7 +395,9 @@ async function integratedAuto(stage) {
   background.globalThis = background;
   vm.createContext(background);
   const prefix = backgroundSource.slice(0, backgroundSource.indexOf('// Product capture is always local.'))
-    .replace("import './extension_helpers.js';", '').replace("import './takeover_runner.js';", '')
+    .replace("import './extension_helpers.js';", '')
+    .replace("import './receiver_transport.js';", '')
+    .replace("import './takeover_runner.js';", '')
     .replace("import {putCloudObject} from './cloud_upload.mjs';", '');
   vm.runInContext(prefix, background);
   const captureStart = backgroundSource.indexOf('chrome.runtime.onMessage.addListener(',

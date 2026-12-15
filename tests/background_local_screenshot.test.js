@@ -129,6 +129,7 @@ test('processScreenshot waits past five seconds for a local download when cloud 
   const backgroundPath = path.join(__dirname, '..', 'background.js');
   const source = fs.readFileSync(backgroundPath, 'utf8')
     .replace("import './extension_helpers.js';", '')
+    .replace("import './receiver_transport.js';", '')
     .replace("import './takeover_runner.js';", '')
     .replace("import {putCloudObject} from './cloud_upload.mjs';", '');
   vm.runInNewContext(source, sandbox, { filename: backgroundPath });
@@ -326,6 +327,7 @@ test('selected image reports incomplete evidence when its JSON sidecar and cloud
   const backgroundPath = path.join(__dirname, '..', 'background.js');
   const source = fs.readFileSync(backgroundPath, 'utf8')
     .replace("import './extension_helpers.js';", '')
+    .replace("import './receiver_transport.js';", '')
     .replace("import './takeover_runner.js';", '')
     .replace("import {putCloudObject} from './cloud_upload.mjs';", '');
   const context = vm.createContext(sandbox);

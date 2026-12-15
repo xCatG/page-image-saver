@@ -104,11 +104,13 @@ function bridge() {
           stored.catalogTakeoverRun.status = 'stopped'; return stored.catalogTakeoverRun;
         }};
     }, summarizeTakeover() { return {}; }},
-    PageImageSaverHelpers: {...require('../extension_helpers.js')}};
+    PageImageSaverHelpers: {...require('../extension_helpers.js')},
+    PageImageSaverReceiverTransport: {...require('../receiver_transport.js')}};
   sandbox.globalThis = sandbox;
   const source = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8')
     .split('// Product capture is always local.')[0]
     .replace("import './extension_helpers.js';", '')
+    .replace("import './receiver_transport.js';", '')
     .replace("import './takeover_runner.js';", '')
     .replace("import {putCloudObject} from './cloud_upload.mjs';", '');
   vm.createContext(sandbox);
@@ -164,7 +166,7 @@ function captureBridge() {
     imageRequests.push(url);
     return {ok: true, url, arrayBuffer: async () => new Uint8Array([1]).buffer};
   };
-  b.sandbox.PageImageSaverHelpers.captureWithReceiver = async (_payload, _settings, io) => {
+  b.sandbox.PageImageSaverReceiverTransport.captureWithReceiver = async (_payload, _settings, io) => {
     await io.fetchImage(black + '.png');
     acquisitions.push('published');
     return {storage: 'receiver', status: 'published'};
@@ -268,7 +270,7 @@ test('old-site stop cannot overwrite a new-site preview during an async control 
 test('late pause is rechecked when automatic image acquisition begins', async () => {
   const b = captureBridge();
   let release;
-  b.sandbox.PageImageSaverHelpers.captureWithReceiver = async (_payload, _settings, io) => {
+  b.sandbox.PageImageSaverReceiverTransport.captureWithReceiver = async (_payload, _settings, io) => {
     await new Promise(resolve => { release = resolve; });
     await io.fetchImage(black + '.png');
     b.acquisitions.push('published');
@@ -483,7 +485,7 @@ function boundCapture(b) {
 
 test('bound capture rechecks pause before acquiring a second image', async () => {
   const b = captureBridge();
-  b.sandbox.PageImageSaverHelpers.captureWithReceiver = async (_payload, _settings, io) => {
+  b.sandbox.PageImageSaverReceiverTransport.captureWithReceiver = async (_payload, _settings, io) => {
     await io.fetchImage(black + '/first.png');
     b.stored.catalogTakeoverRun.status = 'paused';
     await io.fetchImage(black + '/second.png');
@@ -503,7 +505,7 @@ test('bound capture blocks receiver publication after stop, tab replacement, or 
   for (const change of changes) {
     const b = captureBridge();
     const receiver = 'http://127.0.0.1:8765/v1/';
-    b.sandbox.PageImageSaverHelpers.captureWithReceiver = async (_payload, _settings, io) => {
+    b.sandbox.PageImageSaverReceiverTransport.captureWithReceiver = async (_payload, _settings, io) => {
       await io.fetch(receiver + 'evidence', {method: 'PUT'});
       change(b);
       await io.fetch(receiver + 'completion', {method: 'POST'});
@@ -522,7 +524,7 @@ for (const interruption of ['navigation', 'Stop']) test(`${interruption} during 
   let release;
   let reading;
   const started = new Promise(resolve => { reading = resolve; });
-  b.sandbox.PageImageSaverHelpers.captureWithReceiver = async (_payload, _settings, io) => {
+  b.sandbox.PageImageSaverReceiverTransport.captureWithReceiver = async (_payload, _settings, io) => {
     await io.fetch(receiver + 'evidence', {method: 'PUT'});
     b.chrome.storage.local.get = (key, callback) => read(key, value => {
       if (!Array.isArray(key)) return callback(value);
@@ -560,7 +562,7 @@ test('Pause waits for the receiver completion reply and blocks new publications 
     sent++;
     return {json: () => new Promise(resolve => { release = resolve; reading(); })};
   };
-  b.sandbox.PageImageSaverHelpers.captureWithReceiver = async (_payload, _settings, io) => {
+  b.sandbox.PageImageSaverReceiverTransport.captureWithReceiver = async (_payload, _settings, io) => {
     const reply = await io.fetch('http://127.0.0.1:8765/v1/completion', {method: 'POST'});
     return reply.json();
   };
@@ -615,7 +617,7 @@ test('receiver transport fallback cannot start after the bound page changes', as
   const b = captureBridge();
   let exports = 0;
   b.sandbox.PageImageSaverHelpers.exportProductCapture = async () => { exports++; };
-  b.sandbox.PageImageSaverHelpers.captureWithReceiver = async (_payload, _settings, io) => {
+  b.sandbox.PageImageSaverReceiverTransport.captureWithReceiver = async (_payload, _settings, io) => {
     b.tab.url = red;
     return io.download();
   };
@@ -681,6 +683,7 @@ test('structured PDP validation reaches runner through actual content inspection
  b.chrome.tabs.update=update;
 
  const {createTakeoverRunner}=require('../takeover_runner');
+ b.sandbox.CONFIG={receiver:{enabled:false}};
  let run;
  const runner=createTakeoverRunner({...b.io,now:()=>100000,save:async value=>{run=structuredClone(value);b.stored.catalogTakeoverRun=run;},read:async()=>structuredClone(run),alarm:async()=>{},verify:async()=>({status:'missing'})});
  const config=require('../site_config/www.wakudoki.ne.jp.json');
