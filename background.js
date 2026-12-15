@@ -823,9 +823,39 @@ chrome.commands.onCommand.addListener(command => {
   }
 });
 
+// Runs in the page's world so the image request can consume its preload.
+function readPreloadedImageDimensions(url, crossOrigin, referrerPolicy) {
+  const loaded = Array.from(document.images).find(image =>
+    (image.currentSrc || image.src) === url && image.complete && image.naturalWidth > 0);
+  if (loaded) return {width: loaded.naturalWidth, height: loaded.naturalHeight};
+
+  return new Promise(resolve => {
+    const image = new Image();
+    function finish(dimensions) {
+      image.onload = image.onerror = null;
+      resolve(dimensions);
+    }
+    image.onload = () => finish({width: image.naturalWidth, height: image.naturalHeight});
+    image.onerror = () => finish(null);
+    if (crossOrigin !== null) image.crossOrigin = crossOrigin;
+    image.referrerPolicy = referrerPolicy;
+    image.src = url;
+  });
+}
+
 // Handle image save requests
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message.action === 'saveImages') {
+  if (message.action === 'probePreloadedImage') {
+    if (!sender.tab || !sender.documentId || typeof message.url !== 'string' ||
+        !/^https?:\/\//i.test(message.url)) return false;
+    chrome.scripting.executeScript({
+      target: {tabId: sender.tab.id, documentIds: [sender.documentId]},
+      world: 'MAIN',
+      func: readPreloadedImageDimensions,
+      args: [message.url, message.crossOrigin, message.referrerPolicy]
+    }).then(([injection]) => sendResponse(injection?.result ?? null), () => sendResponse(null));
+    return true;
+  } else if (message.action === 'saveImages') {
     const images = message.images;
     const sourceInfo = {
       url: message.sourceUrl,
@@ -864,7 +894,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     
     // Process images in batches to limit concurrent uploads
     processImagesInBatches(images, sourceInfo, sender.tab.id)
-      .then(results => {
+      .then(({results, stoppedStatus, unattemptedUrls}) => {
         processingComplete = true;
         
         const successCount = results.filter(r => r.success).length;
@@ -880,6 +910,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const failedUrls = results
           .filter(r => !r.success && !r.skipped && !r.nonRetryable && r.image && r.image.url)
           .map(r => r.image.url);
+
+        const httpStatuses = [...new Set(results.map(r => r.downloadHttpStatus).filter(status =>
+          Number.isInteger(status) && status >= 100 && status <= 599 && status !== stoppedStatus))]
+          .sort((a, b) => a - b);
+        const notices = [];
+        if (stoppedStatus) {
+          notices.push(`Save queue stopped after HTTP ${stoppedStatus}. You can retry manually later.`);
+        }
+        if (httpStatuses.length) {
+          notices.push(`Image download HTTP status: ${httpStatuses.join(', ')}.`);
+        }
+        if (incompleteEvidence.length) {
+          notices.push(`JSON sidecar evidence is incomplete. Image saved at ${incompleteEvidence[0].savedImagePath || 'an unknown Downloads path'}; inspect Downloads and repair its sidecar manually.`);
+        }
 
         // Collect skip reasons for better user messaging
         const skipReasons = [...new Set(
@@ -901,10 +945,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             skipReasons,
             failures: failedCount,
             failedUrls,
+            unattemptedUrls,
+            stoppedStatus,
             incompleteEvidence,
-            error: incompleteEvidence.length
-              ? `JSON sidecar evidence is incomplete. Image saved at ${incompleteEvidence[0].savedImagePath || 'an unknown Downloads path'}; inspect Downloads and repair its sidecar manually.`
-              : (failedCount ? 'Some images could not be saved.' : undefined),
+            error: notices.join(' ') || (failedCount ? 'Some images could not be saved.' : undefined),
             total: results.length,
             localFolder,
             timestamp: Date.now()
@@ -1190,6 +1234,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 async function processImagesInBatches(images, sourceInfo, tabId) {
   images = globalThis.PageImageSaverHelpers.dedupeManualImages(images, sourceInfo?.url);
   const results = [];
+  let stoppedStatus = null;
   const batchSize = CONFIG.maxConcurrentUploads;
   let totalCompleted = 0;
   let processedInCurrentInterval = 0;
@@ -1251,7 +1296,7 @@ async function processImagesInBatches(images, sourceInfo, tabId) {
     await sendProgressUpdate(true);
     
     // Process in batches
-    for (let i = 0; i < images.length; i += batchSize) {
+    batches: for (let i = 0; i < images.length; i += batchSize) {
       const batch = images.slice(i, i + batchSize);
       console.log(`[UPLOAD BATCH] Processing batch ${Math.floor(i/batchSize) + 1} with ${batch.length} images (${i}-${Math.min(i + batchSize, images.length)})`);
       
@@ -1278,6 +1323,11 @@ async function processImagesInBatches(images, sourceInfo, tabId) {
           console.log(`[UPLOAD FAIL] Image ${imageIndex + 1} failed: ${result.error || 'Unknown error'}`);
         }
         
+        if (result.downloadHttpStatus === 403 || result.downloadHttpStatus === 429) {
+          stoppedStatus = result.downloadHttpStatus;
+          break batches;
+        }
+
         // Send progress updates at regular intervals
         await sendProgressUpdate();
       }
@@ -1290,15 +1340,15 @@ async function processImagesInBatches(images, sourceInfo, tabId) {
     // Final progress update
     await sendProgressUpdate(true);
     
-    console.log(`[UPLOAD COMPLETE] Finished processing all ${images.length} images. Results: ${successCount} successful, ${totalCompleted - successCount} failed`);
+    console.log(`[UPLOAD COMPLETE] Processed ${totalCompleted}/${images.length} images. Results: ${successCount} successful, ${totalCompleted - successCount} failed`);
     
-    return results;
   } catch (error) {
     console.error('Error in batch processing:', error);
     // Send one final update even on error
     await sendProgressUpdate(true);
-    return results; // Return any results we managed to get
   }
+  const unattemptedUrls = stoppedStatus ? images.slice(totalCompleted).map(image => image.url) : [];
+  return {results, stoppedStatus, unattemptedUrls};
 }
 
 // Process a single image
@@ -1477,7 +1527,8 @@ async function processImage(image, sourceInfo) {
     return { 
       success: false, 
       image, 
-      error: error.message 
+      error: error.message,
+      downloadHttpStatus: error.downloadHttpStatus
     };
   }
 }
@@ -1519,7 +1570,10 @@ async function downloadImage(url) {
   });
   
   if (!response.ok) {
-    throw new Error(`Failed to download image: ${response.statusText}`);
+    const statusText = response.statusText ? ` ${response.statusText}` : '';
+    const error = new Error(`Failed to download image: HTTP ${response.status}${statusText}`);
+    error.downloadHttpStatus = response.status;
+    throw error;
   }
   
   return await response.blob();
