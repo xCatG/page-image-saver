@@ -406,6 +406,8 @@ chrome.webRequest.onCompleted.addListener((details) => {
   // Only forward requests from valid tabs
   if (details.tabId >= 0 && details.url) {
     if (details.type === 'image') {
+      if (details.statusCode === 403 || details.statusCode === 429) return;
+
       // Skip tracking pixels and other tracking related images
       if (isTrackingPixel(details.url)) {
         return;
@@ -836,7 +838,7 @@ function readPreloadedImageDimensions(url, crossOrigin, referrerPolicy) {
       resolve(dimensions);
     }
     image.onload = () => finish({width: image.naturalWidth, height: image.naturalHeight});
-    image.onerror = () => finish(null);
+    image.onerror = () => finish({loadFailed: true});
     if (crossOrigin !== null) image.crossOrigin = crossOrigin;
     image.referrerPolicy = referrerPolicy;
     image.src = url;
@@ -848,12 +850,39 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'probePreloadedImage') {
     if (!sender.tab || !sender.documentId || typeof message.url !== 'string' ||
         !/^https?:\/\//i.test(message.url)) return false;
+    let blockedStatus;
+    const webRequest = message.allowOrdinaryFallback ? chrome.webRequest : null;
+    const requestFilter = {urls: ['<all_urls>'], types: ['image'], tabId: sender.tab.id};
+    const probeRequests = new Map();
+    // Record each request's first URL. Redirects keep the request ID even when
+    // the original response headers are unavailable.
+    function observeProbeRequest(details) {
+      if (!details.requestId || probeRequests.has(details.requestId)) return;
+      const sameDocument = details.documentId
+        ? details.documentId === sender.documentId
+        : Number.isInteger(sender.frameId) && details.frameId === sender.frameId;
+      probeRequests.set(details.requestId, sameDocument && details.url === message.url);
+    }
+    function observeProbeHeaders(details) {
+      if (probeRequests.get(details.requestId) &&
+          (details.statusCode === 403 || details.statusCode === 429)) {
+        blockedStatus = details.statusCode;
+      }
+    }
+    // The image error event does not expose HTTP status, and timing may be unavailable.
+    webRequest?.onBeforeRequest.addListener(observeProbeRequest, requestFilter);
+    webRequest?.onHeadersReceived.addListener(observeProbeHeaders, requestFilter);
+    function reply(result) {
+      webRequest?.onBeforeRequest.removeListener(observeProbeRequest);
+      webRequest?.onHeadersReceived.removeListener(observeProbeHeaders);
+      sendResponse(blockedStatus ? {blockedStatus} : result);
+    }
     chrome.scripting.executeScript({
       target: {tabId: sender.tab.id, documentIds: [sender.documentId]},
       world: 'MAIN',
       func: readPreloadedImageDimensions,
       args: [message.url, message.crossOrigin, message.referrerPolicy]
-    }).then(([injection]) => sendResponse(injection?.result ?? null), () => sendResponse(null));
+    }).then(([injection]) => reply(injection?.result ?? null), () => reply(null));
     return true;
   } else if (message.action === 'saveImages') {
     const images = message.images;

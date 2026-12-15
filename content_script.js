@@ -163,7 +163,7 @@ function getExtensionFromContentType(contentType) {
 function matchesImagePreload(link, url) {
   if (link.media && !window.matchMedia(link.media).matches) return false;
   if (link.href === url) return true;
-  const srcset = link.getAttribute('imagesrcset') || '';
+  const srcset = link.imageSrcset || '';
   // A URL token can contain commas. A trailing comma ends a candidate
   // without descriptors. Otherwise skip descriptors up to the next comma.
   const token = /[^,\s]\S*/g;
@@ -181,6 +181,12 @@ function matchesImagePreload(link, url) {
     }
   }
   return false;
+}
+
+function hasIndependentImageTiming(url) {
+  const entries = performance.getEntriesByName(url, 'resource');
+  return entries.some(entry => entry.initiatorType === 'img' || entry.initiatorType === 'css') &&
+    !entries.some(entry => entry.initiatorType === 'link');
 }
 
 /**
@@ -231,24 +237,37 @@ function handleDynamicImage(url) {
   // Chrome keys page preloads by CSP world. Reuse the page's loaded image or
   // probe in the page world with the preload's request settings.
   const preload = Array.from(document.querySelectorAll('link[rel~="preload" i][as="image" i]'))
-    .find(link => matchesImagePreload(link, url));
+    .find(link => matchesImagePreload(link, url) &&
+      (!link.imageSrcset || !hasIndependentImageTiming(url)));
   if (preload) {
+    const allowOrdinaryFallback = Boolean(preload.imageSrcset) && preload.crossOrigin != null;
     chrome.runtime.sendMessage({action: 'probePreloadedImage', url,
-      crossOrigin: preload.crossOrigin, referrerPolicy: preload.referrerPolicy}, response => {
+      crossOrigin: preload.crossOrigin, referrerPolicy: preload.referrerPolicy,
+      allowOrdinaryFallback}, response => {
       if (chrome.runtime.lastError || !response) {
         discoveredUrls.delete(url);
+      } else if (response.blockedStatus) {
         return;
+      } else if (response.loadFailed) {
+        if (allowOrdinaryFallback) probeOrdinaryImage(url, recordDimensions, false);
+        else discoveredUrls.delete(url);
+      } else {
+        recordDimensions(response.width, response.height);
       }
-      recordDimensions(response.width, response.height);
     });
     return;
   }
 
+  probeOrdinaryImage(url, recordDimensions);
+}
+
+function probeOrdinaryImage(url, recordDimensions, retry = true) {
   // Keep the bounded retry chain for ordinary dynamic images.
   const imgEl = new Image();
   let loadAttempt = 0;
   imgEl.onload = () => recordDimensions(imgEl.naturalWidth, imgEl.naturalHeight);
   imgEl.onerror = () => {
+    if (!retry) return;
     loadAttempt++;
     if (loadAttempt === 1) {
       // Retry with crossOrigin=anonymous (handles CORS-blocked images)
