@@ -160,9 +160,38 @@ function getExtensionFromContentType(contentType) {
     };
     return typeMap[contentType.toLowerCase()] || '.jpg'; // Default to .jpg
 }
+function matchesImagePreload(link, url) {
+  if (link.media && !window.matchMedia(link.media).matches) return false;
+  if (link.href === url) return true;
+  const srcset = link.imageSrcset || '';
+  // A URL token can contain commas. A trailing comma ends a candidate
+  // without descriptors. Otherwise skip descriptors up to the next comma.
+  const token = /[^,\s]\S*/g;
+  for (let match; (match = token.exec(srcset));) {
+    const candidate = match[0].replace(/,+$/, '');
+    try {
+      if (new URL(candidate, link.baseURI).href === url) return true;
+    } catch {
+      // Ignore invalid URL candidates.
+    }
+    if (candidate === match[0]) {
+      const separator = srcset.indexOf(',', token.lastIndex);
+      if (separator === -1) break;
+      token.lastIndex = separator + 1;
+    }
+  }
+  return false;
+}
+
+function hasIndependentImageTiming(url) {
+  const entries = performance.getEntriesByName(url, 'resource');
+  return entries.some(entry => entry.initiatorType === 'img' || entry.initiatorType === 'css') &&
+    !entries.some(entry => entry.initiatorType === 'link');
+}
+
 /**
  * Handle a dynamically loaded image URL (from network or DOM),
- * create an Image object to extract metadata, and update UI.
+ * read its dimensions and update the UI.
  */
 function handleDynamicImage(url) {
   // Avoid duplicates using global discoveredUrls set
@@ -179,22 +208,16 @@ function handleDynamicImage(url) {
   // for the same URL don't spawn parallel Image() retry chains.
   discoveredUrls.add(url);
 
-  // Load image for metadata. Use an explicit attempt counter so the error
-  // handler doesn't accidentally loop: after removeAttribute('crossorigin'),
-  // imgEl.crossOrigin returns null again, which would restart the cycle.
-  const imgEl = new Image();
-  let loadAttempt = 0;
-
-  imgEl.onload = () => {
-    if (imgEl.naturalWidth < 10 || imgEl.naturalHeight < 10) return;
+  const recordDimensions = (width, height) => {
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width < 10 || height < 10) return;
 
     const imageObj = {
       url: url,
       alt: filenameFromUrl(url) || '',
-      width: imgEl.naturalWidth,
-      height: imgEl.naturalHeight,
-      naturalWidth: imgEl.naturalWidth,
-      naturalHeight: imgEl.naturalHeight,
+      width,
+      height,
+      naturalWidth: width,
+      naturalHeight: height,
       type: 'dynamic',
       filename: filenameFromUrl(url),
       title: '',
@@ -204,13 +227,47 @@ function handleDynamicImage(url) {
       isLoaded: true
     };
     dynamicImageObjs.push(imageObj);
-    if (imageObj.width >= domainSettings.minWidth && imageObj.height >= domainSettings.minHeight) {
+    if (width >= domainSettings.minWidth && height >= domainSettings.minHeight &&
+        !currentFilteredImages.some(image => image.url === url)) {
       currentFilteredImages.push(imageObj);
       scheduleUpdateImageList();
     }
   };
 
+  // Chrome keys page preloads by CSP world. Reuse the page's loaded image or
+  // probe in the page world with the preload's request settings.
+  const preload = Array.from(document.querySelectorAll('link[rel~="preload" i][as="image" i]'))
+    .find(link => matchesImagePreload(link, url) &&
+      (!link.imageSrcset || !hasIndependentImageTiming(url)));
+  if (preload) {
+    const allowOrdinaryFallback = Boolean(preload.imageSrcset) && preload.crossOrigin != null;
+    chrome.runtime.sendMessage({action: 'probePreloadedImage', url,
+      crossOrigin: preload.crossOrigin, referrerPolicy: preload.referrerPolicy,
+      allowOrdinaryFallback}, response => {
+      if (chrome.runtime.lastError || !response) {
+        discoveredUrls.delete(url);
+      } else if (response.blockedStatus) {
+        return;
+      } else if (response.loadFailed) {
+        if (allowOrdinaryFallback) probeOrdinaryImage(url, recordDimensions, false);
+        else discoveredUrls.delete(url);
+      } else {
+        recordDimensions(response.width, response.height);
+      }
+    });
+    return;
+  }
+
+  probeOrdinaryImage(url, recordDimensions);
+}
+
+function probeOrdinaryImage(url, recordDimensions, retry = true) {
+  // Keep the bounded retry chain for ordinary dynamic images.
+  const imgEl = new Image();
+  let loadAttempt = 0;
+  imgEl.onload = () => recordDimensions(imgEl.naturalWidth, imgEl.naturalHeight);
   imgEl.onerror = () => {
+    if (!retry) return;
     loadAttempt++;
     if (loadAttempt === 1) {
       // Retry with crossOrigin=anonymous (handles CORS-blocked images)
@@ -611,222 +668,16 @@ function findAllImages() {
     return filteredImages;
 }
 
-// Function to check image file size before saving
-async function checkImagesFileSizes(images) {
-  const MIN_FILE_SIZE = 5 * 1024; // 5KB minimum size
-  const TIMEOUT_MS = 5000; // 5 second timeout for each request
-  const BATCH_SIZE = 10; // Process 10 images at a time to avoid too many concurrent requests
-  let validImages = [];
-  
-  // Skip images that have already been sent for upload this session
-  let imagesToCheck = images.filter(image => !alreadyUploadedUrls.has(image.url));
-  
-  // If all images were already uploaded, return the original array for UI feedback
-  if (imagesToCheck.length === 0 && images.length > 0) {
-    console.debug(`[CONTENT LOG] All ${images.length} images have already been sent for upload`);
-    
-    // Show a message in the UI if it's open
-    const statusDiv = document.getElementById('status-message');
-    if (statusDiv) {
-      statusDiv.innerHTML = `<div class="alert alert-info">All ${images.length} selected images have already been sent for upload in this session.</div>`;
+// Apply the local size filter. The saving worker validates the downloaded bytes.
+function filterManualSaveImages(images) {
+  return images.filter(image => {
+    if (!image?.url) return false;
+    if (alreadyUploadedUrls.has(image.url)) return true;
+    if (image.type === 'img' && image.naturalWidth && image.naturalHeight) {
+      return image.naturalWidth >= 50 && image.naturalHeight >= 50;
     }
-    
-    return images; // Return original images so UI can proceed normally
-  }
-  
-  // Continue checking the new images
-  console.debug(`[CONTENT LOG] Checking file sizes for ${imagesToCheck.length} new images (${images.length - imagesToCheck.length} already uploaded)`);
-  
-  // If we filtered any previously uploaded images, update the status message
-  const statusDiv = document.getElementById('status-message');
-  if (statusDiv && imagesToCheck.length < images.length) {
-    statusDiv.innerHTML = `<div class="alert alert-info">Checking ${imagesToCheck.length} new images (${images.length - imagesToCheck.length} were already uploaded)</div>`;
-  }
-  
-  // Function to check a single image with timeout
-  async function checkImage(image) {
-    try {
-      // First, try a more reliable method to check if the image is valid
-      // by using the Image constructor which works with cross-origin images
-      const prevalidateImage = () => {
-        return new Promise((resolve) => {
-          // Create temporary image element to verify the URL is a valid image
-          const img = new Image();
-          
-          // Set a timeout in case the image doesn't load
-          const imgTimeout = setTimeout(() => {
-            // Use debug level for timeouts to reduce console spam
-            console.debug(`[CORS] Image prevalidation timed out`);
-            resolve(true); // Continue anyway, let the server handle it
-          }, 2000);
-          
-          // Image loaded successfully with crossOrigin
-          img.onload = () => {
-            clearTimeout(imgTimeout);
-            // Success doesn't need to be logged to avoid console spam
-            resolve(true);
-          };
-          
-          // Image failed to load with crossOrigin
-          img.onerror = () => {
-            clearTimeout(imgTimeout);
-            // Use debug level for less console spam
-            console.debug(`[CORS] Prevalidation retry: ${image.url.substring(0, 40)}...`);
-            
-            // Try loading without crossOrigin as a fallback
-            const fallbackImg = new Image();
-            
-            // Set a new timeout for the fallback
-            const fallbackTimeout = setTimeout(() => {
-              // Only log timeouts at debug level
-              console.debug(`[CORS] Fallback prevalidation timed out`);
-              resolve(true); // Continue anyway
-            }, 2000);
-            
-            // Handle fallback success - no logging needed
-            fallbackImg.onload = () => {
-              clearTimeout(fallbackTimeout);
-              resolve(true);
-            };
-            
-            // Handle fallback failure - no logging needed
-            fallbackImg.onerror = () => {
-              clearTimeout(fallbackTimeout);
-              // No logging to reduce console spam
-              resolve(true);
-            };
-            
-            // Load without crossOrigin
-            fallbackImg.src = image.url;
-          };
-          
-          // Set crossOrigin to anonymous to avoid tainting the canvas
-          img.crossOrigin = "anonymous";
-          img.src = image.url;
-        });
-      };
-      
-      // Always prevalidate, but don't fail if it doesn't work
-      await prevalidateImage();
-      
-      try {
-        // Create an AbortController for timeout
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
-        
-        // Try a fetch with 'no-cors' mode first to handle cross-origin requests
-        try {
-          const response = await fetch(image.url, { 
-            method: 'HEAD', 
-            credentials: 'include',
-            mode: 'no-cors', // Use no-cors mode to avoid CORS issues
-            signal: controller.signal 
-          });
-          
-          // Clear the timeout
-          clearTimeout(timeoutId);
-          
-          // If using no-cors mode, we can't actually read the headers
-          // But if we got here without an error, the image is probably valid
-          return image;
-        } catch (corsError) {
-          // If no-cors mode failed, try a normal request
-          console.debug(`No-cors request failed for ${image.url}, trying regular request`);
-          
-          // Create a new AbortController for the second attempt
-          const controller2 = new AbortController();
-          const timeoutId2 = setTimeout(() => controller2.abort(), TIMEOUT_MS);
-          
-          const response = await fetch(image.url, { 
-            method: 'HEAD', 
-            credentials: 'include',
-            signal: controller2.signal 
-          });
-          
-          // Clear the timeout
-          clearTimeout(timeoutId2);
-          
-          // If we can get content-length, use it to filter small files
-          const contentLength = response.headers.get('Content-Length');
-          
-          if (contentLength && parseInt(contentLength) < MIN_FILE_SIZE) {
-            console.debug(`Skipping small image (${contentLength} bytes): ${image.url}`);
-            return null; // Skip this image
-          } else {
-            // Check content type to ensure it's actually an image or video stream
-            const contentType = response.headers.get('Content-Type');
-            if (contentType && (contentType.startsWith('image/') || contentType.includes('mpegurl') || image.type === 'stream')) {
-              return image; // Keep this image
-            } else {
-              console.debug(`Skipping non-image content type (${contentType}): ${image.url}`);
-              return null;
-            }
-          }
-        }
-      } catch (fetchError) {
-        // If both fetch attempts failed, but the image loaded in the browser,
-        // let's trust that it's valid and include it
-        console.debug(`All fetch attempts failed for ${image.url}, but proceeding anyway`);
-        return image;
-      }
-    } catch (error) {
-      // If the error is due to timeout, log appropriately
-      if (error.name === 'AbortError') {
-        console.warn(`Timeout checking image: ${image.url}`);
-      } else {
-        console.warn(`Error checking image size for ${image.url}:`, error);
-      }
-      
-      // For errors, we'll keep the image and let the background script handle failures
-      // This prevents the UI from getting stuck on problematic images
-      return image;
-    }
-  
-  }
-  
-  // Use image dimensions as a quick local filter first before making network requests
-  // This can quickly eliminate tiny images
-  const preFilteredImages = imagesToCheck.filter(img => {
-    // Make sure the image object is valid
-    if (!img) return false;
-    
-    // For img elements with natural dimensions
-    if (img.type && img.type === 'img' && img.naturalWidth && img.naturalHeight) {
-      return img.naturalWidth >= 50 && img.naturalHeight >= 50;
-    }
-    // Otherwise keep it for server-side checking
     return true;
   });
-  
-  // Process images in batches to limit concurrent requests
-  for (let i = 0; i < preFilteredImages.length; i += BATCH_SIZE) {
-    const batch = preFilteredImages.slice(i, i + BATCH_SIZE);
-    
-    // Create a promise for each image in the batch
-    const batchPromises = batch.map(image => checkImage(image));
-    
-    // Wait for the current batch to complete
-    const batchResults = await Promise.all(batchPromises);
-    
-    // Add valid images from this batch
-    validImages = validImages.concat(batchResults.filter(image => image !== null));
-    
-    // Update the status message to show progress
-    const processed = Math.min(i + BATCH_SIZE, preFilteredImages.length);
-    const statusDiv = document.getElementById('status-message');
-    if (statusDiv) {
-      statusDiv.innerHTML = `<div class="alert alert-info">Checking images: ${processed}/${preFilteredImages.length} (${validImages.length} valid so far)...</div>`;
-    }
-  }
-  
-  // Add any previously uploaded images to the valid images list for UI feedback
-  if (images.length > imagesToCheck.length) {
-    const previouslyUploaded = images.filter(image => alreadyUploadedUrls.has(image.url));
-    console.debug(`[CONTENT LOG] Adding ${previouslyUploaded.length} previously uploaded images to UI selection`);
-    validImages = [...previouslyUploaded, ...validImages];
-  }
-  
-  return validImages;
 }
 
 // UI to show found images
@@ -1268,8 +1119,7 @@ document.body.appendChild(container);
         img => !ignoredImageUrls.has(normalizeImageUrl(img.url))
       );
 
-      setStatus('Validating...');
-      const valid = await checkImagesFileSizes(allImages);
+      const valid = filterManualSaveImages(allImages);
 
       if (!valid || valid.length === 0) {
         setStatus('No images found', true);
@@ -1315,17 +1165,12 @@ document.body.appendChild(container);
     });
     
     if (selectedImages.length > 0) {
-      // Show saving indicator
-      showStatusMessage(`Checking ${selectedImages.length} image${selectedImages.length > 1 ? 's' : ''}...`, 'info');
-      
       // Disable save button to prevent multiple clicks
       saveBtn.disabled = true;
-      saveBtn.textContent = 'Checking...';
       saveBtn.style.backgroundColor = '#cccccc';
       
       try {
-        // Check file sizes before saving
-        const validImages = await checkImagesFileSizes(selectedImages);
+        const validImages = filterManualSaveImages(selectedImages);
         
         if (!validImages || validImages.length === 0) {
           showStatusMessage('No valid images found to save (images may be too small).', 'error');
@@ -1343,8 +1188,8 @@ document.body.appendChild(container);
         
         await saveImagesToStorage(validImages);
       } catch (error) {
-        console.error("Error during image checking:", error);
-        showStatusMessage(`Error checking images: ${error.message}`, 'error');
+        console.error("Error starting image save:", error);
+        showStatusMessage(`Error starting image save: ${error.message}`, 'error');
         
         // Re-enable the button
         saveBtn.disabled = false;
@@ -2051,9 +1896,9 @@ function updateProgressIndicator(completed, total, successCount) {
 }
 
 // Function to show completion notification
-function showCompletionNotification(count, success = true, errorMessage = null, localFolder = null, skipped = 0, skipReasons = []) {
+function showCompletionNotification(count, success = true, errorMessage = null, localFolder = null, skipped = 0, skipReasons = [], queueStopped = false) {
   // Check if we need to keep the progress indicator for partial uploads
-  const keepProgressIndicator = !success && currentProgressInfo && 
+  const keepProgressIndicator = !success && !queueStopped && currentProgressInfo &&
                                (currentProgressInfo.completed < currentProgressInfo.total);
   
   if (keepProgressIndicator) {
@@ -2131,10 +1976,12 @@ function showCompletionNotification(count, success = true, errorMessage = null, 
   } else {
     if (count > 0) {
       // Partial success
-      message.innerHTML = `Partial success: saved ${count} image${count > 1 ? 's' : ''}<br>` +
-                          `Some images failed to upload.`;
+      message.append(`Partial success: saved ${count} image${count > 1 ? 's' : ''}`,
+        document.createElement('br'), 'Some images failed to save.');
       if (errorMessage) {
-        message.innerHTML += `<br><small>${errorMessage}</small>`;
+        const detail = document.createElement('small');
+        detail.textContent = errorMessage;
+        message.append(document.createElement('br'), detail);
       }
     } else {
       // Complete failure
@@ -2269,6 +2116,7 @@ function ensureProgressListener() {
           message.failedUrls.forEach(url => alreadyUploadedUrls.delete(url));
           console.debug(`[CONTENT LOG] Removed ${message.failedUrls.length} failed URLs from dedup set (retryable)`);
         }
+        for (const url of message.unattemptedUrls || []) alreadyUploadedUrls.delete(url);
 
         if (message.success) {
           // Show success notification
@@ -2278,7 +2126,8 @@ function ensureProgressListener() {
         } else {
           // Show error notification
           console.error(`[CONTENT ERROR] Showing error notification: ${message.error}`);
-          showCompletionNotification(currentProgressInfo.successCount || 0, false, message.error);
+          showCompletionNotification(message.count ?? currentProgressInfo.successCount, false, message.error,
+            null, 0, [], message.stoppedStatus === 403 || message.stoppedStatus === 429);
           console.error(`[CONTENT ERROR] ${message.error || 'Unknown error occurred'}`);
         }
         
@@ -2312,13 +2161,8 @@ function saveImagesToStorage(images) {
     return true;
   });
   
-  // Add all the current images to the alreadyUploadedUrls set
-  // so we don't upload them again, even if the upload fails
-  images.forEach(image => {
-    if (image && image.url) {
-      alreadyUploadedUrls.add(image.url);
-    }
-  });
+  // Reserve queued URLs until the worker reports which can be retried.
+  newImages.forEach(image => alreadyUploadedUrls.add(image.url));
   
   // If all images have already been uploaded, show a message
   if (newImages.length === 0) {
