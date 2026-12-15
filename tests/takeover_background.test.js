@@ -49,7 +49,8 @@ function bridge() {
   const passive = () => ({addListener() {}});
   const chrome = {
     runtime: {lastError: null, onMessage: event(runtimeMessages), onStartup: passive()},
-    webRequest: {onCompleted: event(webCompleted), onHeadersReceived: event(webHeaders)},
+    webRequest: {onCompleted: event(webCompleted), onHeadersReceived: event(webHeaders),
+      onBeforeRedirect: passive(), onErrorOccurred: passive()},
     alarms: {onAlarm: passive(), create() {}, clear() {}},
     notifications: {create() {}},
     storage: {local: {

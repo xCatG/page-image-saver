@@ -241,7 +241,7 @@ test('background capture message selects receiver without using cloud settings',
     fetch: async url => { calls.push(url); return ok({complete: true, captured_at: payload.captured_at}); },
     chrome: {
       runtime: {onMessage: event(), onInstalled: passive(), onStartup: passive(), lastError: null},
-      webRequest: {onCompleted: passive()},
+      webRequest: {onCompleted: passive(), onBeforeRedirect: passive(), onErrorOccurred: passive()},
       alarms: {onAlarm: passive(), create() {}},
       storage: {sync: {get: (_key, callback) => callback({imageUploaderSettings: {
         receiver: {enabled: true, url: settings.url},

@@ -12,7 +12,10 @@ const takeoverDocumentId = Array.from(crypto.getRandomValues(new Uint8Array(16))
 let currentDomain = '';
 let originalPageTitle = document.title; // Captured before any extension modifications
 let allImagesCache = [];
-let currentFilteredImages = []; // Add this line to track current filtered images
+let currentFilteredImages = [];
+const imageSelections = new Map();
+const renderedImageRows = new WeakMap();
+const thumbnailRequestUrls = new Set();
 // Global set to dedupe URLs across all discovery methods
 let discoveredUrls = new Set();
 // Global set to track URLs that have already been sent for upload in the current session
@@ -27,6 +30,10 @@ let ignoredImageUrls = new Set();
 
 function normalizeImageUrl(url) {
   try { return url.split('?')[0].split('#')[0]; } catch { return url; }
+}
+
+function imageRequestUrl(url) {
+  return url.split('#', 1)[0];
 }
 
 // Extract a clean filename from a URL (strips query, hash, path prefix)
@@ -61,6 +68,7 @@ function loadDomainSettings(domain, callback) {
 // Load ignored image URLs from storage at startup
 chrome.storage.sync.get('ignoredImageUrls', (result) => {
   ignoredImageUrls = new Set((result.ignoredImageUrls || []).map(normalizeImageUrl));
+  scheduleUpdateImageList();
 });
 
 // Filter images by size
@@ -226,12 +234,7 @@ function handleDynamicImage(url) {
       sourceAttribute: 'dynamic',
       isLoaded: true
     };
-    dynamicImageObjs.push(imageObj);
-    if (width >= domainSettings.minWidth && height >= domainSettings.minHeight &&
-        !currentFilteredImages.some(image => image.url === url)) {
-      currentFilteredImages.push(imageObj);
-      scheduleUpdateImageList();
-    }
+    recordDynamicImage(imageObj);
   };
 
   // Chrome keys page preloads by CSP world. Reuse the page's loaded image or
@@ -310,12 +313,17 @@ function handleDynamicStream(url) {
     isLoaded: true
   };
   
-  dynamicImageObjs.push(streamObj);
-  // Add to current filter list unconditionally
-  currentFilteredImages.push(streamObj);
-  
-  if (document.getElementById('image-selector-container')) {
-    updateImageList(currentFilteredImages);
+  recordDynamicImage(streamObj);
+}
+
+function recordDynamicImage(image) {
+  dynamicImageObjs.push(image);
+  if (!allImagesCache.some(item => item.url === image.url)) allImagesCache.push(image);
+  if ((image.type === 'stream' ||
+       (image.width >= domainSettings.minWidth && image.height >= domainSettings.minHeight)) &&
+      !currentFilteredImages.some(item => item.url === image.url)) {
+    currentFilteredImages.push(image);
+    scheduleUpdateImageList();
   }
 }
 
@@ -390,14 +398,17 @@ function shouldSkipImage(url) {
   }
 }
 
-function findAllImages() {
-    allImagesCache = [];
+function isSidebarElement(element) {
+  return !!element.closest('#image-selector-container');
+}
 
-    const imgElements = Array.from(document.querySelectorAll('img'));
+function findAllImages() {
+    const imgElements = Array.from(document.querySelectorAll('img')).filter(el => !isSidebarElement(el));
 
     const elementsWithBgImages = Array.from(document.querySelectorAll(
         '*:not(script):not(style):not(input):not(textarea):not(select):not(button):not(link):not(meta)'
     )).filter(el => {
+        if (isSidebarElement(el)) return false;
         const style = window.getComputedStyle(el);
         const bgImage = style.backgroundImage;
         return bgImage && bgImage !== 'none' && bgImage.startsWith('url(');
@@ -619,13 +630,10 @@ function findAllImages() {
     // Combine static image list
     let allImages = [...imageUrls, ...bgImageUrls];
 
-    // Merge in any dynamic images discovered before UI open
-    if (dynamicImageObjs.length > 0) {
-      dynamicImageObjs.forEach(imgObj => {
-        if (imgObj && imgObj.url && !allImages.some(i => i.url === imgObj.url)) {
-          allImages.push(imgObj);
-        }
-      });
+    // Prefer page metadata when the same URL was also found dynamically.
+    const pageUrls = new Set(allImages.map(image => image.url));
+    for (const image of dynamicImageObjs) {
+      if (!pageUrls.has(image.url)) allImages.push(image);
     }
 
     // Filter out small SVGs likely used as icons
@@ -662,10 +670,7 @@ function findAllImages() {
     allImagesCache = [...allImages];
 
     // Filter by size using domain settings
-    const filteredImages = filterImagesBySize(allImages, domainSettings.minWidth, domainSettings.minHeight);
-    currentFilteredImages = filteredImages; // Update the currently displayed/filtered list
-
-    return filteredImages;
+    return filterImagesBySize(allImages, domainSettings.minWidth, domainSettings.minHeight);
 }
 
 // Apply the local size filter. The saving worker validates the downloaded bytes.
@@ -683,26 +688,18 @@ function filterManualSaveImages(images) {
 // UI to show found images
 function createImageSelectionUI(images) {
   console.log('Creating UI for', images.length, 'images');
-  
-  // Initialize currentFilteredImages with the images being displayed
-  currentFilteredImages = images;
+
+  if (document.getElementById('image-selector-container')) {
+    updateImageList(images);
+    return;
+  }
+  imageSelections.clear();
   
   // Make sure allImagesCache is properly set if it's empty
   if (allImagesCache.length === 0) {
     allImagesCache = [...images];
   }
   
-  // Remove any existing UI to prevent duplicates
-  const existingContainer = document.getElementById('image-selector-container');
-  if (existingContainer) {
-    document.body.removeChild(existingContainer);
-    // Return early if there's already a UI open and we're clicking the button again with the same images
-    // This prevents duplicate image display when clicking the button multiple times
-    if (currentFilteredImages === images && existingContainer.getAttribute('data-images-count') === images.length.toString()) {
-      return;
-    }
-  }
-
   // Create a container for our UI
   const container = document.createElement('div');
   container.id = 'image-selector-container';
@@ -843,14 +840,9 @@ imageList.style.cssText = `
   align-items: start;
 `;
 
-// Add each image item to the list
-images.forEach((image, index) => {
-  const imgContainer = _createImageItemElement(image, index);
-  imageList.appendChild(imgContainer);
-});
-
 container.appendChild(imageList);
 document.body.appendChild(container);
+updateImageList(images);
 
   const catalogSection = container.querySelector('#catalog-capture-section');
   const catalogOpenKey = `catalogCaptureOpen:${currentDomain}`;
@@ -1068,17 +1060,17 @@ document.body.appendChild(container);
 
   // Add event listeners
   document.getElementById('select-all-btn').addEventListener('click', () => {
-    const checkboxes = imageList.querySelectorAll('input[type="checkbox"]');
-    checkboxes.forEach(cb => {
-      const idx = parseInt(cb.dataset.index);
-      const img = currentFilteredImages[idx];
-      if (img && !ignoredImageUrls.has(normalizeImageUrl(img.url))) cb.checked = true;
-    });
+    for (const row of imageList.children) {
+      const item = renderedImageRows.get(row);
+      if (item && !item.isIgnored) setImageSelected(item, true);
+    }
   });
   
   document.getElementById('deselect-all-btn').addEventListener('click', () => {
-    const checkboxes = imageList.querySelectorAll('input[type="checkbox"]');
-    checkboxes.forEach(cb => cb.checked = false);
+    for (const row of imageList.children) {
+      const item = renderedImageRows.get(row);
+      if (item) setImageSelected(item, false);
+    }
   });
   
   document.getElementById('save-page-btn').addEventListener('click', async () => {
@@ -1146,23 +1138,7 @@ document.body.appendChild(container);
 
   document.getElementById('save-selected-btn').addEventListener('click', async () => {
     const saveBtn = document.getElementById('save-selected-btn');
-    const selectedImages = [];
-    const checkboxes = imageList.querySelectorAll('input[type="checkbox"]:checked');
-    
-    checkboxes.forEach(cb => {
-      try {
-        const index = parseInt(cb.dataset.index);
-        // Use currentFilteredImages instead of images
-        if (!isNaN(index) && index >= 0 && index < currentFilteredImages.length) {
-          const image = currentFilteredImages[index];
-          if (image && image.url) {
-            selectedImages.push(image);
-          }
-        }
-      } catch (error) {
-        console.error("Error processing selected image:", error);
-      }
-    });
+    const selectedImages = selectedRenderedImages(imageList);
     
     if (selectedImages.length > 0) {
       // Disable save button to prevent multiple clicks
@@ -1287,8 +1263,21 @@ function saveImageSizeFilter() {
   showStatusMessage(`Settings saved for ${currentDomain}`, 'success');
 }
 
-// Helper function to create an image item element
-function _createImageItemElement(image, index) {
+function setImageSelected(item, checked) {
+  item.checkbox.checked = checked;
+  imageSelections.set(item.image.url, {checked, whileIgnored: item.isIgnored});
+}
+
+function selectedRenderedImages(imageList) {
+  const images = [];
+  for (const row of imageList?.children || []) {
+    const item = renderedImageRows.get(row);
+    if (item?.checkbox.checked) images.push(item.image);
+  }
+  return images;
+}
+
+function _createImageItemElement(image, isIgnored, alreadyUploaded) {
   const imgContainer = document.createElement('div');
   imgContainer.style.cssText = `
     border: 1px solid #ddd;
@@ -1300,12 +1289,6 @@ function _createImageItemElement(image, index) {
     flex-direction: column;
     cursor: pointer;
   `;
-  
-  // Add data attribute for tracking
-  imgContainer.dataset.index = index;
-  
-  // Check if this image URL has already been uploaded during this session
-  const alreadyUploaded = alreadyUploadedUrls.has(image.url);
   
   // If already uploaded, add visual indicator
   if (alreadyUploaded) {
@@ -1329,9 +1312,6 @@ function _createImageItemElement(image, index) {
     imgContainer.appendChild(badge);
   }
 
-  // Check if this image URL is ignored
-  const isIgnored = ignoredImageUrls.has(normalizeImageUrl(image.url));
-
   if (isIgnored) {
     imgContainer.style.opacity = '0.45';
 
@@ -1354,9 +1334,17 @@ function _createImageItemElement(image, index) {
   // Create checkbox for selection
   const checkbox = document.createElement('input');
   checkbox.type = 'checkbox';
-  checkbox.id = `img-${index}`;
-  checkbox.dataset.index = index;
-  checkbox.checked = !isIgnored;
+  const choice = imageSelections.get(image.url);
+  checkbox.checked = isIgnored ? !!(choice?.whileIgnored && choice.checked) : choice?.checked ?? true;
+  const item = {image, checkbox, isIgnored, alreadyUploaded};
+  renderedImageRows.set(imgContainer, item);
+  checkbox.addEventListener('change', () => setImageSelected(item, checkbox.checked));
+  imgContainer.addEventListener('click', event => {
+    if (event.target === checkbox) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setImageSelected(item, !checkbox.checked);
+  });
   checkbox.style.cssText = `
     position: absolute;
     top: 5px;
@@ -1449,14 +1437,6 @@ function _createImageItemElement(image, index) {
       imgContainer.appendChild(info);
       imgContainer.appendChild(dimensionsInfo);
       
-      imgContainer.addEventListener('click', (event) => {
-        if (event.target !== checkbox) {
-          event.preventDefault();
-          event.stopPropagation();
-          checkbox.checked = !checkbox.checked;
-        }
-      });
-      
       return imgContainer;
     }
 
@@ -1524,15 +1504,6 @@ function _createImageItemElement(image, index) {
       imgContainer.appendChild(info);
       imgContainer.appendChild(dimensionsInfo);
       
-      // Add click event
-      imgContainer.addEventListener('click', (event) => {
-        if (event.target !== checkbox) {
-          event.preventDefault();
-          event.stopPropagation();
-          checkbox.checked = !checkbox.checked;
-        }
-      });
-      
       return imgContainer;
     }
   }
@@ -1590,6 +1561,7 @@ function _createImageItemElement(image, index) {
   };
   
   // Set the src after setting up error handlers
+  thumbnailRequestUrls.add(imageRequestUrl(new URL(image.url, window.location.href).href));
   imgEl.src = image.url;
   
   // Append the image to the thumbnail container
@@ -1679,8 +1651,12 @@ function _createImageItemElement(image, index) {
     chrome.storage.sync.get('ignoredImageUrls', (result) => {
       let list = result.ignoredImageUrls || [];
       if (ignoredImageUrls.has(normalized)) {
-        list = list.filter(u => u !== normalized);
+        list = list.filter(u => normalizeImageUrl(u) !== normalized);
         ignoredImageUrls.delete(normalized);
+        // Reset ignored overrides before a future ignore of this URL family.
+        for (const [url, selection] of imageSelections) {
+          if (selection.whileIgnored && normalizeImageUrl(url) === normalized) selection.whileIgnored = false;
+        }
       } else {
         if (!list.includes(normalized)) list.push(normalized);
         ignoredImageUrls.add(normalized);
@@ -1690,19 +1666,6 @@ function _createImageItemElement(image, index) {
     });
   });
   imgContainer.appendChild(ignoreBtn);
-
-  // Add click event to the container - toggle checkbox when clicking anywhere on the item
-  imgContainer.addEventListener('click', (event) => {
-    // Don't toggle if clicking directly on the checkbox (let the checkbox handle itself)
-    if (event.target !== checkbox && event.target !== ignoreBtn) {
-      // Prevent event bubbling
-      event.preventDefault();
-      event.stopPropagation();
-
-      // Toggle the checkbox
-      checkbox.checked = !checkbox.checked;
-    }
-  });
 
   return imgContainer;
 }
@@ -1717,33 +1680,39 @@ function scheduleUpdateImageList() {
   }, 150);
 }
 
-// Update image list with filtered images
+const imageRowFields = ['type', 'alt', 'filename', 'width', 'height', 'naturalWidth',
+  'naturalHeight', 'element', 'className', 'bgSize'];
+
 function updateImageList(filteredImages) {
-  try {
-    // Ensure the UI container and title element exist before updating
-    const container = document.getElementById('image-selector-container');
-    if (!container) return;
-    const titleElement = container.querySelector('h2');
-    if (!titleElement) return;
+  const container = document.getElementById('image-selector-container');
+  const imageList = container?.querySelector('#image-list');
+  if (!imageList) return;
 
-    // Store the filtered images in our global variable
-    currentFilteredImages = filteredImages;
-    // Update title count
-    titleElement.textContent = `Images Found (${filteredImages.length})`;
-
-    // Clear existing image list
-    const imageList = document.getElementById('image-list');
-    if (!imageList) return;
-    imageList.innerHTML = '';
-
-    // Populate with new filtered images using the helper function
-    filteredImages.forEach((image, index) => {
-      const imgContainer = _createImageItemElement(image, index);
-      imageList.appendChild(imgContainer);
-    });
-  } catch (error) {
-    // UI may not be ready; silently ignore update errors
+  currentFilteredImages = filteredImages;
+  const count = String(filteredImages.length);
+  if (container.getAttribute('data-images-count') !== count) {
+    container.setAttribute('data-images-count', count);
+    container.querySelector('h2').textContent = `Images Found (${count})`;
   }
+
+  const oldRows = new Map(Array.from(imageList.children, row => [renderedImageRows.get(row)?.image.url, row]));
+  let next = imageList.firstElementChild;
+  for (const image of filteredImages) {
+    let row = oldRows.get(image.url);
+    const item = renderedImageRows.get(row);
+    const isIgnored = ignoredImageUrls.has(normalizeImageUrl(image.url));
+    const alreadyUploaded = alreadyUploadedUrls.has(image.url);
+    if (item && item.isIgnored === isIgnored && item.alreadyUploaded === alreadyUploaded &&
+        imageRowFields.every(field => item.image[field] === image[field])) {
+      item.image = image;
+      oldRows.delete(image.url);
+    } else {
+      row = _createImageItemElement(image, isIgnored, alreadyUploaded);
+    }
+    if (row !== next) imageList.insertBefore(row, next);
+    next = row.nextElementSibling;
+  }
+  for (const row of oldRows.values()) row.remove();
 }
 
 // Function to show status message
@@ -2476,7 +2445,7 @@ function captureProductSeen(config, product = capturePageProduct(config)) {
     document.querySelector('meta[property="og:type"][content="product"]'));
 }
 
-function captureGallery(config, mode) {
+function captureGallery(config, mode, {allowEmpty = false} = {}) {
   if (mode === 'site' && config?.product?.renditionResolver === 'bravissimo')
     return captureBravissimoProduct().images;
 
@@ -2529,8 +2498,8 @@ function captureGallery(config, mode) {
       node.getAttribute('src') || node.currentSrc :
       node.getAttribute('data-src') || node.currentSrc || node.getAttribute('src') || node.getAttribute('href'));
   } else {
-    const checked = document.querySelectorAll('#image-selector-container input[type="checkbox"]:checked');
-    urls = Array.from(checked, node => currentFilteredImages[Number(node.dataset.index)]?.url);
+    urls = selectedRenderedImages(document.querySelector('#image-selector-container #image-list'))
+      .map(image => image.url);
   }
   if (mode === 'site' && config?.product?.originalImageUrlPattern) {
     const resolved = Array.from(document.querySelectorAll(config.product.allImagesSelector),
@@ -2546,7 +2515,7 @@ function captureGallery(config, mode) {
       if (url.protocol === 'http:' || url.protocol === 'https:') unique.add(url.href);
     } catch (_) { /* Ignore non-image or malformed discovered URLs. */ }
   }
-  if (!unique.size) throw new Error('No selected product images');
+  if (!unique.size && !allowEmpty) throw new Error('No selected product images');
   return Array.from(unique);
 }
 
@@ -2610,20 +2579,18 @@ function assertTakeoverBinding(binding, config = null) {
 }
 
 function rescanCaptureImages() {
-  const displayedImages = currentFilteredImages;
-  try { findAllImages(); }
-  finally {
-    // A rescan updates discovery, but does not rebuild the panel's indexed checkboxes.
-    if (document.getElementById('image-selector-container')) currentFilteredImages = displayedImages;
-  }
+  findAllImages();
 }
 
 async function captureCurrentProduct({manual, scopeOverride = null, binding = null, autoPageLoad = false}) {
   const config = await loadCaptureSiteConfig();
   assertTakeoverBinding(binding, config);
   const mode = manual ? document.getElementById('capture-image-mode').value : 'site';
-  const selectedGallery = config?.product?.lazyLoad && mode === 'selected' ? captureGallery(config, mode) : null;
-  if (config?.product?.lazyLoad) {
+  const selectedGallery = mode === 'selected' ? captureGallery(config, mode) : null;
+  const matchesSelection = gallery => selectedGallery.length === gallery.length &&
+    selectedGallery.every(url => gallery.includes(url));
+  const lazyLoad = config?.product?.lazyLoad;
+  if (lazyLoad) {
     await globalThis.PageImageSaverHelpers.prepareLazyGallery(config, document);
     rescanCaptureImages();
   }
@@ -2636,6 +2603,10 @@ async function captureCurrentProduct({manual, scopeOverride = null, binding = nu
   const policy = manual ? document.getElementById('capture-color-policy').value :
     config?.captureColorPolicy || (config?.colorVariantStrategy === 'separate-url' ? 'url' : 'color');
   const readState = () => {
+    if (selectedGallery && !lazyLoad &&
+        !matchesSelection(captureGallery(config, mode, {allowEmpty: true}))) {
+      throw new Error('Image selection changed during capture. Review the checkboxes and click Capture again.');
+    }
     const product = capturePageProduct(config);
     const gallery = selectedGallery || captureGallery(config, mode);
     const swatchColor = captureSwatchColor();
@@ -2643,7 +2614,11 @@ async function captureCurrentProduct({manual, scopeOverride = null, binding = nu
       colorConflict: !!(product.color && swatchColor && product.color !== swatchColor)};
   };
   const url = binding?.expectedUrl || captureCanonicalUrl({config});
-  const previous = previousCaptureStates.get(url);
+  let previous = previousCaptureStates.get(url);
+  // A different row order alone is not evidence that a new color's images loaded.
+  if (previous && selectedGallery && matchesSelection(previous.gallery)) {
+    previous = {...previous, gallery: selectedGallery};
+  }
   const transform = config?.product?.highResTransform;
   const state = await globalThis.PageImageSaverHelpers.waitForCaptureState(readState, previous,
     {timeoutMs: 8000, pollMs: 200, colorPolicy: policy, imageTransform: transform,
@@ -3079,7 +3054,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     return true;
   } else if (message.action === 'dynamicImageLoaded') {
-    handleDynamicImage(message.url);
+    // A thumbnail's network completion is indistinguishable from a page load of
+    // the same URL. Page DOM and hover discovery still look for those images.
+    if (!thumbnailRequestUrls.has(imageRequestUrl(message.originalUrl || message.url))) {
+      handleDynamicImage(message.url);
+    }
     try { sendResponse({received: true}); } catch (e) {}
     return true;
   } else if (message.action === 'dynamicStreamLoaded') {
@@ -3121,8 +3100,9 @@ console.log('Page Image Saver content script loaded.');
 
   const mo = new MutationObserver(records => {
     records.forEach(record => {
+      if (record.target.nodeType === 1 && isSidebarElement(record.target)) return;
       record.addedNodes.forEach(node => {
-        if (node.nodeType !== 1) return;
+        if (node.nodeType !== 1 || isSidebarElement(node)) return;
 
         // Process IMG elements
         if (node.tagName === 'IMG' && node.src) {
@@ -3165,11 +3145,12 @@ console.log('Page Image Saver content script loaded.');
   // 3. Hover listener to catch pop-up or lazy-loaded content on mouseover
   // Debounced: only runs if the sidebar is open, and at most once per 500ms of idle
   let hoverTimer;
-  document.addEventListener('mouseover', () => {
+  document.addEventListener('mouseover', event => {
+    if (event.target.nodeType === 1 && isSidebarElement(event.target)) return;
     if (!document.getElementById('image-selector-container')) return;
     clearTimeout(hoverTimer);
     hoverTimer = setTimeout(() => {
-      findAllImages();
+      if (document.getElementById('image-selector-container')) updateImageList(findAllImages());
     }, 500);
   }, true);
 })();

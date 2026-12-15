@@ -82,7 +82,7 @@ test('processScreenshot waits past five seconds for a local download when cloud 
         onStartup: chromeEvent(),
         lastError: null
       },
-      webRequest: { onCompleted: chromeEvent() },
+      webRequest: {onCompleted: chromeEvent(), onBeforeRedirect: chromeEvent(), onErrorOccurred: chromeEvent()},
       alarms: {onAlarm: chromeEvent(), create() {}},
       storage: {
         sync: {
@@ -279,7 +279,7 @@ test('selected image reports incomplete evidence when its JSON sidecar and cloud
     chrome: {
       runtime: { onMessage: chromeEvent(listeners), onInstalled: chromeEvent(),
         onStartup: chromeEvent(), lastError: null },
-      webRequest: { onCompleted: chromeEvent() },
+      webRequest: {onCompleted: chromeEvent(), onBeforeRedirect: chromeEvent(), onErrorOccurred: chromeEvent()},
       alarms: {onAlarm: chromeEvent(), create() {}},
       storage: {
         sync: {

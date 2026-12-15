@@ -11,18 +11,31 @@ from playwright.sync_api import sync_playwright
 
 
 SOURCE = (Path(__file__).resolve().parents[1] / "content_script.js").read_text()
-START = SOURCE.index("function createImageSelectionUI(images) {")
-END = SOURCE.index("// Apply size filter to images", START)
-PANEL_SOURCE = SOURCE[START:END]
+BACKGROUND = (Path(__file__).resolve().parents[1] / "background.js").read_text()
+PANEL_SOURCE = (
+    SOURCE[SOURCE.index("function normalizeImageUrl("):SOURCE.index("// Function to get the current domain")]
+    + SOURCE[SOURCE.index("function filterImagesBySize("):SOURCE.index("function showStatusMessage(")]
+    + SOURCE[SOURCE.index("function captureGallery("):SOURCE.index("function captureSwatchColor(")]
+    + SOURCE[SOURCE.index("(function() {", SOURCE.index("// ================= Dynamic Image Capture")):
+             SOURCE.index("// =======================================================================")]
+)
 
 BOOTSTRAP = """
 let currentDomain = 'shop.example.test';
 let currentFilteredImages = [];
 let allImagesCache = [];
 let ignoredImageUrls = new Set();
+const imageSelections = new Map();
+const renderedImageRows = new WeakMap();
+const thumbnailRequestUrls = new Set();
+const alreadyUploadedUrls = new Set();
+const discoveredUrls = new Set();
+const dynamicImageObjs = [];
 let domainSettings = {minWidth: 50, minHeight: 50};
 globalThis.storageValues = {};
 globalThis.actions = [];
+globalThis.savedImages = [];
+globalThis.saveImagesToStorage = images => savedImages.push(...images);
 globalThis.chrome = {
   runtime: {lastError: null},
   storage: {
@@ -32,20 +45,24 @@ globalThis.chrome = {
       },
       set(values) { Object.assign(storageValues, values); }
     },
-    sync: {get(_key, callback) { callback({}); }}
+    sync: {
+      get(_key, callback) { callback({...storageValues}); },
+      set(values) { Object.assign(storageValues, values); }
+    }
   }
 };
 globalThis.loadCaptureSiteConfig = async () => null;
 globalThis.capturePageProduct = () => ({});
 globalThis.refreshTakeoverProgress = async () => {};
-globalThis.normalizeImageUrl = url => url;
-globalThis._createImageItemElement = () => document.createElement('div');
 globalThis.captureCurrentProduct = async () => { actions.push('capture'); return {}; };
 globalThis.recordCaptureFailure = async () => {};
 globalThis.showStatusMessage = () => {};
 globalThis.inspectTakeoverPage = async () => ({});
 globalThis.takeoverRequest = async action => { actions.push(action); return {}; };
-globalThis.PageImageSaverHelpers = {captureResultMessage: () => 'Captured'};
+globalThis.PageImageSaverHelpers = {
+  captureResultMessage: () => 'Captured',
+  filenameFromUrl: (url, fallback) => new URL(url).pathname.split('/').pop() || fallback
+};
 """
 
 
@@ -63,6 +80,9 @@ class CatalogPanelBrowserTest(unittest.TestCase):
     def setUp(self):
         self.page = self.browser.new_page(viewport={"width": 1280, "height": 900})
         self.page.set_default_timeout(3000)
+        self.page.route("https://shop.example.test/**", lambda route: route.fulfill(
+            content_type="image/svg+xml",
+            body='<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160"/>'))
         self.page.set_content("<!doctype html><html><body></body></html>")
         self.page.add_script_tag(content=BOOTSTRAP + PANEL_SOURCE)
 
@@ -232,12 +252,8 @@ class CatalogPanelBrowserTest(unittest.TestCase):
         self.assertEqual(self.page.locator("#capture-failures img").count(), 0)
 
     def test_toolbar_and_catalog_buttons_keep_their_click_handlers(self):
-        self.open_panel()
-        self.page.evaluate("""currentFilteredImages = [{url: 'https://shop.example.test/bra.png'}];
-          const checkbox = document.createElement('input');
-          checkbox.type = 'checkbox';
-          checkbox.dataset.index = '0';
-          document.querySelector('#image-list').appendChild(checkbox);""")
+        self.page.evaluate("""createImageSelectionUI([{url: 'https://shop.example.test/bra.png'}])""")
+        self.page.locator("#image-list input").uncheck()
         self.page.locator("#select-all-btn").click()
         self.assertTrue(self.page.locator("#image-list input").is_checked())
         self.page.locator("#deselect-all-btn").click()
@@ -256,12 +272,8 @@ class CatalogPanelBrowserTest(unittest.TestCase):
                                                      "takeoverResume", "takeoverStop", "takeoverExport"])
 
     def test_toolbar_does_not_change_host_page_checkboxes_with_same_id(self):
-        self.page.evaluate("""document.body.innerHTML = '<div id="image-list"><input type="checkbox" data-index="0" checked></div>'""")
-        self.open_panel()
-        self.page.evaluate("""currentFilteredImages = [{url: 'https://shop.example.test/bra.png'}];
-          const checkbox = document.createElement('input');
-          checkbox.type = 'checkbox'; checkbox.dataset.index = '0';
-          document.querySelector('#image-selector-container #image-list').appendChild(checkbox);""")
+        self.page.evaluate("""document.body.innerHTML = '<div id="image-list"><input type="checkbox" checked></div>';
+          createImageSelectionUI([{url: 'https://shop.example.test/bra.png'}]);""")
         host = self.page.locator("body > #image-list input")
         own = self.page.locator("#image-selector-container #image-list input")
         self.page.locator("#select-all-btn").click()
@@ -269,6 +281,96 @@ class CatalogPanelBrowserTest(unittest.TestCase):
         self.page.locator("#deselect-all-btn").click()
         self.assertFalse(own.is_checked())
         self.assertTrue(host.is_checked())
+
+    def test_selections_survive_dynamic_addition_filtering_and_ignore_by_exact_url(self):
+        self.page.evaluate("""() => {
+          const images = [100, 200].map(width => ({width, height: width,
+            url: 'https://shop.example.test/bra.png?w=' + width}));
+          createImageSelectionUI(images);
+          window.firstThumbnail = document.querySelector('#image-list img');
+        }""")
+        boxes = self.page.locator("#image-list input")
+        self.page.locator("#image-list > div").first.click(position={"x": 15, "y": 40})
+        self.assertFalse(boxes.nth(0).is_checked())
+        boxes.nth(1).uncheck()
+        boxes.nth(1).check()
+        self.page.evaluate("handleDynamicImage('https://shop.example.test/new.png')")
+        self.page.wait_for_function("document.querySelectorAll('#image-list input').length === 3")
+        self.assertTrue(self.page.evaluate("firstThumbnail === document.querySelector('#image-list img')"))
+        self.assertEqual([box.is_checked() for box in boxes.all()], [False, True, True])
+
+        self.page.locator("#min-width").fill("180")
+        self.page.locator("#apply-filter-btn").click()
+        self.assertEqual([box.is_checked() for box in boxes.all()], [True])
+        self.page.locator("#min-width").fill("50")
+        self.page.locator("#apply-filter-btn").click()
+        self.assertEqual([box.is_checked() for box in boxes.all()], [False, True, True])
+
+        self.page.get_by_role("button", name="✕ Ignore", exact=True).first.click()
+        self.assertEqual([box.is_checked() for box in boxes.all()], [False, False, True])
+        self.page.get_by_role("button", name="↩ Unignore", exact=True).first.click()
+        self.assertEqual([box.is_checked() for box in boxes.all()], [False, True, True])
+
+    def test_save_and_catalog_use_the_rows_even_when_discovery_reorders(self):
+        self.page.evaluate("""() => {
+          const chosen = {url: 'https://shop.example.test/chosen.png', alt: 'Chosen image'};
+          const other = {url: 'https://shop.example.test/other.png'};
+          createImageSelectionUI([chosen, other]);
+          document.querySelector('#image-list > div:last-child input').click();
+          document.querySelector('#capture-same-color-selection').checked = true;
+          currentFilteredImages = [other, chosen];
+        }""")
+        chosen = "https://shop.example.test/chosen.png"
+        self.assertEqual(self.page.evaluate("captureGallery(null, 'selected')"), [chosen])
+        self.page.locator("#save-selected-btn").click()
+        self.assertEqual(self.page.evaluate("savedImages"), [{"url": chosen, "alt": "Chosen image"}])
+        self.page.evaluate("updateImageList(currentFilteredImages)")
+        boxes = self.page.locator("#image-list input")
+        self.assertEqual([box.is_checked() for box in boxes.all()], [False, True])
+        self.assertEqual(self.page.evaluate("captureGallery(null, 'selected')"), [chosen])
+
+    def test_hover_rescan_removes_stale_rows_and_skips_sidebar_images(self):
+        listener = SOURCE.index("\nchrome.runtime.onMessage.addListener((message, sender, sendResponse)")
+        self.page.add_script_tag(content="""
+          const requestEvents = {};
+          let receiveContentMessage;
+          chrome.runtime.onMessage = {addListener(fn) { receiveContentMessage = fn; }};
+          chrome.tabs = {sendMessage(_tab, message, callback) { receiveContentMessage(message, {}, callback); }};
+          chrome.webRequest = Object.fromEntries(['onCompleted', 'onBeforeRedirect', 'onErrorOccurred']
+            .map(event => [event, {addListener(fn) { requestEvents[event] = fn; }}]));
+        """ + SOURCE[listener:SOURCE.index("// Log that the content script has loaded", listener)]
+            + BACKGROUND[BACKGROUND.index("function isTrackingPixel("):
+                         BACKGROUND.index("const settingsHelpers =")])
+        self.page.evaluate("""() => {
+          document.body.innerHTML = '<img id="first" width="100" height="100" ' +
+            'data-src="https://shop.example.test/first.png?w=160#detail"><img width="100" height="100" ' +
+            'data-src="https://shop.example.test/second.png">';
+          createImageSelectionUI(findAllImages());
+          window.secondRow = document.querySelector('#image-list').lastElementChild;
+          secondRow.querySelector('input').click();
+          secondRow.style.backgroundImage = 'url(https://shop.example.test/sidebar.png)';
+        }""")
+        self.page.wait_for_function("document.querySelector('#image-list img').naturalWidth > 0")
+        self.page.evaluate("""() => {
+          const preview = {tabId: 1, type: 'image', url: 'https://shop.example.test/first.png?w=160'};
+          requestEvents.onCompleted({...preview, requestId: 'direct'});
+          const redirected = 'https://shop.example.test/final.png';
+          requestEvents.onBeforeRedirect({...preview, requestId: 'redirected', redirectUrl: redirected});
+          requestEvents.onCompleted({...preview, requestId: 'redirected', url: redirected});
+          const first = document.querySelector('#first');
+          first.dataset.src = 'https://shop.example.test/replacement.png';
+          first.dispatchEvent(new MouseEvent('mouseover', {bubbles: true}));
+          requestEvents.onCompleted({...preview, requestId: 'page-image',
+            url: 'https://shop.example.test/first.png?w=240'});
+        }""")
+        self.page.wait_for_function("""document.querySelector('#image-list img').src.endsWith('/replacement.png') &&
+            document.querySelectorAll('#image-list input').length === 3""")
+        self.assertEqual(self.page.evaluate("allImagesCache.map(image => image.url)"), [
+            "https://shop.example.test/replacement.png", "https://shop.example.test/second.png",
+            "https://shop.example.test/first.png?w=240"])
+        self.assertTrue(self.page.evaluate("secondRow === document.querySelector('#image-list').children[1]"))
+        self.assertEqual([box.is_checked() for box in self.page.locator("#image-list input").all()],
+                         [True, False, True])
 
     def test_new_manual_failure_appears_while_catalog_stays_open(self):
         self.page.evaluate("""(() => { captureCurrentProduct = async () => { throw Error('receiver unreachable'); };

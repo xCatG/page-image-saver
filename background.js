@@ -502,8 +502,25 @@ function isTrackingPixel(url) {
   return trackingPatterns.some(pattern => url.includes(pattern));
 }
 
+const redirectedImageRequests = new Map();
+const imageRequestFilter = {urls: ['<all_urls>'], types: ['image']};
+chrome.webRequest.onBeforeRedirect.addListener(details => {
+  if (!/^https?:/.test(details.redirectUrl)) {
+    redirectedImageRequests.delete(details.requestId);
+    return;
+  }
+  if (details.tabId >= 0 && !redirectedImageRequests.has(details.requestId)) {
+    redirectedImageRequests.set(details.requestId, details.url);
+  }
+}, imageRequestFilter);
+chrome.webRequest.onErrorOccurred.addListener(details => {
+  redirectedImageRequests.delete(details.requestId);
+}, imageRequestFilter);
+
 // Listen to all network requests and notify content scripts of dynamic image or video loads
 chrome.webRequest.onCompleted.addListener((details) => {
+  const originalUrl = redirectedImageRequests.get(details.requestId);
+  redirectedImageRequests.delete(details.requestId);
   // Only forward requests from valid tabs
   if (details.tabId >= 0 && details.url) {
     if (details.type === 'image') {
@@ -529,6 +546,7 @@ chrome.webRequest.onCompleted.addListener((details) => {
       chrome.tabs.sendMessage(details.tabId, {
         action: 'dynamicImageLoaded',
         url: details.url,
+        ...(originalUrl && {originalUrl}),
         timestamp: details.timeStamp
       }, () => {
         if (chrome.runtime.lastError) {

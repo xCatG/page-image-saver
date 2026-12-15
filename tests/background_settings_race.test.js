@@ -35,7 +35,7 @@ function bridge(status = 'running') {
     runtime: {id: 'test-extension', getURL: path => 'chrome-extension://test-extension/' + path,
       lastError: null, onMessage: event(runtimeMessages),
       onInstalled: event(installed), onStartup: event(startup)},
-    webRequest: {onCompleted: passive()},
+    webRequest: {onCompleted: passive(), onBeforeRedirect: passive(), onErrorOccurred: passive()},
     alarms: {onAlarm: event(alarms), create(name, options) {scheduled.push({name,options});}, clear() {}},
     storage: {
       sync: {

@@ -18,6 +18,8 @@ class LazyGalleryTest(unittest.TestCase):
 
     def fixture(self):
         page = self.browser.new_page(viewport={"width": 900, "height": 600})
+        page.route('https://imagedelivery.net/**', lambda route: route.fulfill(
+            content_type='image/svg+xml', body='<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>'))
         page.set_content(''.join('<div class="frame--blurring" style="height:900px">'
                                 '<img class="gallery" width="300" height="400"></div>' for _ in range(4)))
         page.add_script_tag(path=str(ROOT / 'extension_helpers.js'))
@@ -96,7 +98,6 @@ class LazyGalleryTest(unittest.TestCase):
                 page.add_script_tag(content='''
                   const assertTakeoverBinding = () => {};
                   const loadCaptureSiteConfig = async () => config;
-                  let currentFilteredImages = [];
                   let rescanned = 0;
                   const findAllImages = () => { rescanned = [...document.images].filter(img => img.src.includes('imagedelivery.net')).length; };
                   PageImageSaverHelpers.waitForCaptureState = async () => { throw new Error('ready:' + rescanned); };
@@ -132,14 +133,18 @@ class LazyGalleryTest(unittest.TestCase):
     def test_selected_urls_survive_rescan_reordering(self):
         page = self.fixture()
         source = (ROOT / 'content_script.js').read_text()
-        begin = source.find('function rescanCaptureImages(')
-        if begin < 0:
-            begin = source.index('async function captureCurrentProduct(')
-        capture = source[begin:source.index('function takeoverRequest(')]
+        capture = source[source.index('function rescanCaptureImages('):source.index('function takeoverRequest(')]
         gallery = source[source.index('function captureGallery('):source.index('function captureSwatchColor(')]
+        selection = source[source.index('function setImageSelected('):source.index('function showStatusMessage(')]
+        request_url = source[source.index('function imageRequestUrl('):source.index('// Extract a clean filename')]
         try:
+            page.route('https://example.test/**', lambda route: route.fulfill(
+                content_type='image/svg+xml', body='<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"/>'))
             page.add_script_tag(content='''
               let currentFilteredImages = [{url:'https://example.test/chosen'}, {url:'https://example.test/other'}];
+              const imageSelections = new Map();
+              const renderedImageRows = new WeakMap();
+              const thumbnailRequestUrls = new Set();
               const assertTakeoverBinding = () => {};
               const loadCaptureSiteConfig = async () => config;
               const findAllImages = () => { currentFilteredImages = [{url:'https://example.test/new'}, ...currentFilteredImages]; };
@@ -149,13 +154,16 @@ class LazyGalleryTest(unittest.TestCase):
               const captureCanonicalUrl = () => 'https://example.test/product';
               const previousCaptureStates = new Map();
               PageImageSaverHelpers.waitForCaptureState = async read => { throw new Error(read().gallery.join(',')); };
-            ''' + gallery + capture)
+            ''' + request_url + selection + gallery + capture)
             page.evaluate('''() => {
               const panel = document.createElement('div'); panel.id = 'image-selector-container';
               panel.innerHTML = '<select id="capture-image-mode"><option value="selected">selected</option></select>' +
                 '<select id="capture-color-policy"><option value="url">url</option></select>' +
-                '<input type="checkbox" data-index="0" checked>';
+                '<div id="image-list"></div>';
+              const list = panel.querySelector('#image-list');
+              for (const image of currentFilteredImages) list.append(_createImageItemElement(image, false, false));
               document.body.append(panel);
+              list.lastElementChild.querySelector('input').click();
             }''')
             result = page.evaluate('''async () => {
               try { await captureCurrentProduct({manual:true}); }
