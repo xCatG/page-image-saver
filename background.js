@@ -5,6 +5,9 @@ const TAKEOVER_ALARM = 'catalog-takeover-step';
 const takeoverHttpStatus = new Map();
 const takeoverBlockedStatus = new Map();
 const takeoverBlockedWaiters = new Map();
+const takeoverPublications = new Set();
+let takeoverStopping = false;
+let takeoverStopRevision = 0;
 function observeTakeoverHttp(details) {
   if (details.type === 'main_frame' && Number.isInteger(details.tabId)) {
     takeoverHttpStatus.set(details.tabId, details.statusCode);
@@ -73,8 +76,42 @@ function takeoverSameUrl(actual, expected) {
 }
 
 async function takeoverOwnedTab(binding) {
-  const state = await chromeCallback(callback => chrome.storage.local.get('catalogTakeoverTabId', callback));
-  const run = await takeoverIo.read();
+  if (takeoverStopping) throw new Error('take-over run/tab binding changed');
+  const stopRevision = takeoverStopRevision;
+  let navigated = false;
+  function onRemoved(tabId) {
+    if (tabId === binding.tabId) navigated = true;
+  }
+  function onUpdated(tabId, info) {
+    if (info.status === 'loading' || info.url !== undefined) onRemoved(tabId);
+  }
+  chrome.tabs.onUpdated.addListener(onUpdated);
+  chrome.tabs.onRemoved.addListener(onRemoved);
+  try {
+    const run = await readTakeoverBinding(binding);
+    if (navigated) throw new Error('take-over document changed during capture');
+    if (stopRevision !== takeoverStopRevision) throw new Error('take-over run/tab binding changed');
+    return run;
+  } finally {
+    chrome.tabs.onUpdated.removeListener(onUpdated);
+    chrome.tabs.onRemoved.removeListener(onRemoved);
+  }
+}
+
+async function readTakeoverBinding(binding) {
+  const expectedUrl = binding.documentUrl || binding.expectedUrl;
+  const tab = await chromeCallback(callback => chrome.tabs.get(binding.tabId, callback));
+  if (tab?.pendingUrl || !takeoverSameUrl(tab?.url, expectedUrl)) {
+    throw new Error('take-over tab URL changed');
+  }
+  const document = await takeoverMessage(binding.tabId, {action: 'takeoverDocumentCheck'});
+  if (!binding.documentId || document.documentId !== binding.documentId ||
+      !takeoverSameUrl(document.url, expectedUrl)) {
+    throw new Error('take-over document changed during capture');
+  }
+  const state = await chromeCallback(callback =>
+    chrome.storage.local.get(['catalogTakeoverTabId', 'catalogTakeoverRun'], callback));
+  const run = state.catalogTakeoverRun;
   if (state.catalogTakeoverTabId !== binding.tabId || run?.status !== 'running' ||
       run.generation !== binding.generation || run.current?.phase !== 'product' ||
       run.current.url !== binding.expectedUrl ||
@@ -84,11 +121,15 @@ async function takeoverOwnedTab(binding) {
       run.current.binding.selectedColor !== binding.selectedColor) {
     throw new Error('take-over run/tab binding changed');
   }
-  const tab = await chromeCallback(callback => chrome.tabs.get(binding.tabId, callback));
-  if (!takeoverSameUrl(tab?.url, binding.documentUrl || binding.expectedUrl)) {
-    throw new Error('take-over tab URL changed');
-  }
-  return tab;
+  return run;
+}
+
+function trackTakeoverPublication(publication) {
+  if (takeoverStopping) throw new Error('take-over run/tab binding changed');
+  if (takeoverPublications.has(publication)) return;
+  takeoverPublications.add(publication);
+  const settled = () => takeoverPublications.delete(publication);
+  void publication.then(settled, settled);
 }
 
 async function assertAutoCaptureAllowed(sender) {
@@ -148,10 +189,6 @@ const takeoverIo = {
     await takeoverOwnedTab(binding);
     const reply = await takeoverMessage(binding.tabId, {action: 'takeoverCapture', scope, binding});
     await takeoverOwnedTab(binding);
-    const current = await takeoverMessage(binding.tabId, {action: 'takeoverDocumentCheck'});
-    if (current.documentId !== binding.documentId || !takeoverSameUrl(current.url, binding.documentUrl || url)) {
-      throw new Error('take-over document changed during capture');
-    }
     return reply.result;
   },
   verify: async identity => {
@@ -326,8 +363,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       await globalThis.PageImageSaverHelpers.saveCaptureDownload(chrome, dataUrl, filename);
       return run;
     }
-    if (message.action === 'takeoverPause') return takeoverRunner.pause();
-    if (message.action === 'takeoverStop') return takeoverRunner.stop();
+    if (message.action === 'takeoverPause' || message.action === 'takeoverStop') {
+      takeoverStopping = true;
+      takeoverStopRevision++;
+      try {
+        const run = await (message.action === 'takeoverPause' ? takeoverRunner.pause() : takeoverRunner.stop());
+        // A publication already sent may finish. Wait for its client-side
+        // outcome before acknowledging the control, without holding up capture I/O.
+        await Promise.allSettled(takeoverPublications);
+        return run;
+      } finally {
+        takeoverStopping = false;
+      }
+    }
     if (message.action === 'takeoverResume') {
       await requireSettingsReady();
       const paused = await takeoverRunner.read();
@@ -346,7 +394,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return run;
   };
   // The host check and the runner's read/write must be one ordered transition.
-  const request = message.action === 'takeoverStatus' ? handle() : queueTakeoverControl(handle);
+  const request = message.action === 'takeoverStatus' && !takeoverStopping ? handle() : queueTakeoverControl(handle);
   request.then(run => sendResponse({success: true, run, summary: globalThis.PageImageSaverTakeover.summarizeTakeover(run)}))
     .catch(error => sendResponse({success: false, error: String(error?.message || error)}));
   return true;
@@ -364,8 +412,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message.action !== 'captureProductLocal') return false;
   const helpers = globalThis.PageImageSaverHelpers;
+  const binding = message.runBinding;
   const assertCaptureAuthority = async () => {
     if (message.autoPageLoad) await assertAutoCaptureAllowed(sender);
+    if (binding) return takeoverOwnedTab(binding);
   };
   const fetchImage = async url => {
     await assertCaptureAuthority();
@@ -375,37 +425,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return {bytes, contentType: response.headers?.get?.('content-type') || null,
       fetched_url: response.url};
   };
-  const download = () => helpers.exportProductCapture(message.payload, {
-    fetchImage,
-    saveBytes: async (filename, bytes) => {
-      await assertCaptureAuthority();
-      const dataUrl = await blobToDataUrl(new Blob([bytes], {type: 'application/octet-stream'}));
-      await assertCaptureAuthority();
-      await helpers.saveCaptureDownload(chrome, dataUrl, filename);
-    }
-  });
+  const download = async () => {
+    await assertCaptureAuthority();
+    return helpers.exportProductCapture(message.payload, {
+      fetchImage,
+      saveBytes: async (filename, bytes) => {
+        const dataUrl = await blobToDataUrl(new Blob([bytes], {type: 'application/octet-stream'}));
+        await assertCaptureAuthority();
+        if (binding && filename.endsWith('/complete.json')) trackTakeoverPublication(save);
+        await helpers.saveCaptureDownload(chrome, dataUrl, filename);
+      }
+    });
+  };
   const save = (async () => {
     await requireSettingsReady();
-    await assertCaptureAuthority();
-    if (message.runBinding) {
-      const binding = message.runBinding;
-      const identity = message.payload?.identity;
-      const run = await takeoverIo.read();
-      if (sender.tab?.id !== binding.tabId ||
-          (!takeoverSameUrl(sender.url || sender.tab?.url, binding.documentUrl || binding.expectedUrl) &&
-           !takeoverSameUrl(sender.url || sender.tab?.url, binding.expectedUrl)) ||
-          !globalThis.PageImageSaverTakeover.captureIdentityMatches(
-            identity, run, binding.expectedUrl, run.current?.binding?.selectedColor ?? null)) {
+    if (binding && (sender.tab?.id !== binding.tabId ||
+        (!takeoverSameUrl(sender.url || sender.tab?.url, binding.documentUrl || binding.expectedUrl) &&
+         !takeoverSameUrl(sender.url || sender.tab?.url, binding.expectedUrl)))) {
+      throw new Error('take-over capture sender or identity mismatch');
+    }
+    const run = await assertCaptureAuthority();
+    if (binding) {
+      if (!globalThis.PageImageSaverTakeover.captureIdentityMatches(
+        message.payload?.identity, run, binding.expectedUrl, binding.selectedColor ?? null)) {
         throw new Error('take-over capture sender or identity mismatch');
       }
-      await takeoverOwnedTab(binding);
-      if (CONFIG.receiver?.enabled !== true && (await takeoverIo.read())?.mode !== 'capture-discovery')
+      if (CONFIG.receiver?.enabled !== true && run.mode !== 'capture-discovery')
         throw new Error('take-over receiver is not configured');
     }
     const receiver = CONFIG.receiver;
     return receiver?.enabled === true
       ? helpers.captureWithReceiver(message.payload, requireReceiverCredentials(receiver), {
-        fetch: async (...args) => { await assertCaptureAuthority(); return fetch(...args); },
+        fetch: async (url, options) => {
+          await assertCaptureAuthority();
+          if (binding && url.endsWith('/v1/completion')) trackTakeoverPublication(save);
+          return fetch(url, options);
+        },
         fetchImage, download
       })
       : download().then(record => ({storage: 'downloads', status: 'published', record}));
@@ -847,6 +902,46 @@ function readPreloadedImageDimensions(url, crossOrigin, referrerPolicy) {
   });
 }
 
+async function captureSenderVisibleTab(sender) {
+  const {id: tabId, windowId} = sender.tab || {};
+  if (!Number.isInteger(tabId) || !Number.isInteger(windowId) || sender.frameId !== 0) {
+    throw new Error('Screenshot capture requires a top-level page tab.');
+  }
+
+  let changed = false;
+  function onActivated(active) {
+    if (active.windowId === windowId && active.tabId !== tabId) changed = true;
+  }
+  function onUpdated(id, info) {
+    if (id === tabId && (info.status === 'loading' || info.url !== undefined)) changed = true;
+  }
+  async function assertActive() {
+    const [active] = await chromeCallback(callback =>
+      chrome.tabs.query({active: true, windowId}, callback));
+    if (changed || active?.id !== tabId || active.pendingUrl || !takeoverSameUrl(active.url, sender.url)) {
+      throw new Error('Screenshot capture stopped because the active tab or page changed.');
+    }
+  }
+
+  // Check each strip and discard pixels if activation or navigation changed
+  // while Chrome was capturing, even if the original tab is active again.
+  chrome.tabs.onActivated.addListener(onActivated);
+  chrome.tabs.onUpdated.addListener(onUpdated);
+  try {
+    await assertActive();
+    const response = await new Promise(resolve => {
+      chrome.tabs.captureVisibleTab(windowId, {format: 'png', quality: 100}, dataUrl => {
+        resolve(globalThis.PageImageSaverHelpers.buildCaptureVisibleTabResponse(chrome.runtime.lastError, dataUrl));
+      });
+    });
+    await assertActive();
+    return response;
+  } finally {
+    chrome.tabs.onActivated.removeListener(onActivated);
+    chrome.tabs.onUpdated.removeListener(onUpdated);
+  }
+}
+
 // Handle image save requests
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (['saveImages', 'processScreenshot', 'testConnection'].includes(message.action)) {
@@ -1040,14 +1135,7 @@ function handleMediaMessage(message, sender, sendResponse) {
     
     return true; // Keep the message channel open for async response
   } else if (message.action === 'captureVisibleTab') {
-    // Capture the visible part of the tab
-    chrome.tabs.captureVisibleTab(
-      sender.tab.windowId,
-      { format: 'png', quality: 100 },
-      dataUrl => {
-        sendResponse(globalThis.PageImageSaverHelpers.buildCaptureVisibleTabResponse(chrome.runtime.lastError, dataUrl));
-      }
-    );
+    captureSenderVisibleTab(sender).then(sendResponse, error => sendResponse({error: error.message}));
     return true; // Keep the message channel open for async response
   } else if (message.action === 'processScreenshot') {
     // Handle screenshot upload
@@ -1118,26 +1206,15 @@ function handleMediaMessage(message, sender, sendResponse) {
       return true;
     }
     
-    // Set a timeout to ensure sendResponse happens even if processing takes too long
-    const responseTimeout = setTimeout(() => {
-      console.warn('Screenshot processing took too long, sending preliminary response');
-      sendResponse({
-        success: true,
-        provisional: true,
-        message: 'Processing started, check notifications for completion'
-      });
-    }, 5000); // 5 second timeout
-    
     // Wait for all operations to complete
-    Promise.all(promises)
+    Promise.allSettled(promises)
       .then(results => {
-        // Clear the timeout
-        clearTimeout(responseTimeout);
-        
         console.log('Screenshot save operations completed:', results);
         
         // Filter successful results
-        const successfulResults = results.filter(r => r && r.success);
+        const successfulResults = results.filter(r => r.status === 'fulfilled' && r.value?.success)
+          .map(r => r.value);
+        const saveError = results.find(r => r.status === 'rejected')?.reason?.message;
         console.log('Successful operations:', successfulResults.length);
         
         try {
@@ -1149,7 +1226,7 @@ function handleMediaMessage(message, sender, sendResponse) {
           } else {
             sendResponse({
               success: false,
-              error: 'Failed to save screenshot'
+              error: saveError || 'Failed to save screenshot'
             });
           }
         } catch (responseError) {
@@ -1176,9 +1253,6 @@ function handleMediaMessage(message, sender, sendResponse) {
         }
       })
       .catch(error => {
-        // Clear the timeout
-        clearTimeout(responseTimeout);
-        
         console.error('Error processing screenshot:', error);
         
         try {
@@ -1928,6 +2002,7 @@ async function uploadToS3(blob, filename, imageInfo, sourceInfo, settings, domai
     }
 
     return {
+      success: true,
       url: fileUrl,
       size: blob.size,
       type: blob.type,
@@ -2090,6 +2165,7 @@ async function uploadToR2WithKeys(blob, fullPath, imageInfo, sourceInfo, setting
     }
 
     return {
+      success: true,
       url: fileUrl,
       size: blob.size,
       type: blob.type,

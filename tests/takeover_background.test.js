@@ -42,7 +42,7 @@ function bridge() {
   const tab = {id: 7, status: 'loading', url: black};
   const stored = {catalogTakeoverRun: {domain: 'shop.example.test', status: 'running', generation: 2,
     current: {phase: 'product', url: black}}, catalogTakeoverTabId: 7};
-  const controls = {beforeStop: null};
+  const controls = {beforeStop: null, documentId: 'doc-black'};
   let io;
   const event = listeners => ({addListener(fn) { listeners.push(fn); },
     removeListener(fn) { const index = listeners.indexOf(fn); if (index >= 0) listeners.splice(index, 1); }});
@@ -53,7 +53,9 @@ function bridge() {
     alarms: {onAlarm: passive(), create() {}, clear() {}},
     notifications: {create() {}},
     storage: {local: {
-      get(key, callback) { callback({[key]: stored[key]}); },
+      get(key, callback) {
+        callback(Object.fromEntries([key].flat().map(name => [name, stored[name]])));
+      },
       set(value, callback) { Object.assign(stored, value); callback?.(); }
     }},
     tabs: {onUpdated: event(tabUpdated), onRemoved: event(tabRemoved),
@@ -63,6 +65,10 @@ function bridge() {
       remove(_id, callback) { callback?.(); },
       sendMessage(_id, message, callback) {
         messages.push(message);
+        if (message.action === 'takeoverDocumentCheck') {
+          callback({success: true, documentId: controls.documentId, url: tab.url});
+          return;
+        }
         if (message.action === 'takeoverInspect') callback({success: true, page: {
           kind: 'product', url: black, documentId: 'doc-black',
           product: {name: 'Lace Bra', category: 'Bras'}, colorLinks: []}});
@@ -85,6 +91,11 @@ function bridge() {
       return {tick: async () => {}, read: async () => stored.catalogTakeoverRun,
         preview: async config => {
           stored.catalogTakeoverRun = {domain: config.domain, status: 'preview', generation: 3};
+          return stored.catalogTakeoverRun;
+        },
+        pause: async () => {
+          stored.catalogTakeoverRun.status = 'paused';
+          stored.catalogTakeoverRun.generation++;
           return stored.catalogTakeoverRun;
         },
         stop: async () => {
@@ -438,6 +449,7 @@ test('tab URL comparison accepts real VS apostrophe encodings but not another pr
   const config = require('../site_config/www.bravissimo.com.json');
   const binding = {tabId:7, documentId:'doc-bravissimo', generation:2, expectedUrl:f.canonical, selectedColor:f.color};
   b.tab.url = f.canonical;
+  b.controls.documentId = binding.documentId;
   b.stored.catalogTakeoverRun = {domain:config.domain, config, status:'running', generation:2,
     current:{phase:'product', url:f.canonical, binding}};
   const message = {action:'captureProductLocal', runBinding:binding, payload:{identity:{
@@ -458,6 +470,177 @@ test('tab URL comparison accepts real VS apostrophe encodings but not another pr
   b.stored.catalogTakeoverRun.config = {...config, captureColorPolicy:undefined};
   assert.equal((await dispatch(message)).success, false);
   assert.equal(b.acquisitions.length, 1);
+});
+
+function boundCapture(b) {
+  const binding = {tabId: 7, documentId: 'doc-black', generation: 2, expectedUrl: black};
+  b.stored.catalogTakeoverRun.current.binding = binding;
+  return {action: 'captureProductLocal', runBinding: binding,
+    payload: {identity: {domain: 'shop.example.test', product_url: black, color_key: 'url'}}};
+}
+
+test('bound capture rechecks pause before acquiring a second image', async () => {
+  const b = captureBridge();
+  b.sandbox.PageImageSaverHelpers.captureWithReceiver = async (_payload, _settings, io) => {
+    await io.fetchImage(black + '/first.png');
+    b.stored.catalogTakeoverRun.status = 'paused';
+    await io.fetchImage(black + '/second.png');
+  };
+  const result = await b.dispatch(boundCapture(b));
+  assert.equal(result.success, false);
+  assert.match(result.error, /binding changed/);
+  assert.deepEqual(b.imageRequests, [black + '/first.png']);
+});
+
+test('bound capture blocks receiver publication after stop, tab replacement, or same-URL reload', async () => {
+  const changes = [
+    b => { b.stored.catalogTakeoverRun.status = 'stopped'; },
+    b => { b.stored.catalogTakeoverTabId = 8; },
+    b => { b.controls.documentId = 'doc-reloaded'; }
+  ];
+  for (const change of changes) {
+    const b = captureBridge();
+    const receiver = 'http://127.0.0.1:8765/v1/';
+    b.sandbox.PageImageSaverHelpers.captureWithReceiver = async (_payload, _settings, io) => {
+      await io.fetch(receiver + 'evidence', {method: 'PUT'});
+      change(b);
+      await io.fetch(receiver + 'completion', {method: 'POST'});
+    };
+    const result = await b.dispatch(boundCapture(b));
+    assert.equal(result.success, false);
+    assert.match(result.error, /binding changed|document changed/);
+    assert.deepEqual(b.imageRequests, [receiver + 'evidence']);
+  }
+});
+
+for (const interruption of ['navigation', 'Stop']) test(`${interruption} during the final storage read revokes receiver publication`, async () => {
+  const b = captureBridge();
+  const receiver = 'http://127.0.0.1:8765/v1/';
+  const read = b.chrome.storage.local.get;
+  let release;
+  let reading;
+  const started = new Promise(resolve => { reading = resolve; });
+  b.sandbox.PageImageSaverHelpers.captureWithReceiver = async (_payload, _settings, io) => {
+    await io.fetch(receiver + 'evidence', {method: 'PUT'});
+    b.chrome.storage.local.get = (key, callback) => read(key, value => {
+      if (!Array.isArray(key)) return callback(value);
+      const snapshot = structuredClone(value);
+      release = () => callback(snapshot);
+      reading();
+    });
+    await io.fetch(receiver + 'completion', {method: 'POST'});
+  };
+  const capture = b.dispatch(boundCapture(b));
+  await started;
+  if (interruption === 'Stop') {
+    const stop = await b.dispatch({action: 'takeoverStop'});
+    assert.equal(stop.run.status, 'stopped', 'a publication still in its authority check cannot hold up Stop');
+  } else {
+    b.controls.documentId = 'doc-reloaded';
+    b.tabUpdated.slice().forEach(listener => listener(7, {status: 'loading'}, b.tab));
+  }
+  release();
+  const result = await capture;
+  assert.equal(result.success, false);
+  assert.match(result.error, interruption === 'Stop' ? /binding changed/ : /document changed/);
+  assert.deepEqual(b.imageRequests, [receiver + 'evidence']);
+  assert.equal(b.tabUpdated.length, 1, 'temporary navigation listener was removed');
+  assert.equal(b.tabRemoved.length, 1, 'temporary removal listener was removed');
+});
+
+test('Pause waits for the receiver completion reply and blocks new publications while waiting', async () => {
+  const b = captureBridge();
+  let release;
+  let reading;
+  const started = new Promise(resolve => { reading = resolve; });
+  let sent = 0;
+  b.sandbox.fetch = async () => {
+    sent++;
+    return {json: () => new Promise(resolve => { release = resolve; reading(); })};
+  };
+  b.sandbox.PageImageSaverHelpers.captureWithReceiver = async (_payload, _settings, io) => {
+    const reply = await io.fetch('http://127.0.0.1:8765/v1/completion', {method: 'POST'});
+    return reply.json();
+  };
+  const message = boundCapture(b);
+  const capture = b.dispatch(message);
+  await started;
+  let acknowledged = false;
+  const pause = b.dispatch({action: 'takeoverPause'}).then(reply => { acknowledged = true; return reply; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(b.stored.catalogTakeoverRun.status, 'paused');
+  let statusReturned = false;
+  const status = b.dispatch({action: 'takeoverStatus'}).then(reply => { statusReturned = true; return reply; });
+  assert.equal((await b.dispatch(message)).success, false);
+  assert.equal(sent, 1);
+  assert.equal(acknowledged, false);
+  assert.equal(statusReturned, false);
+  release({storage: 'receiver', status: 'published'});
+  assert.equal((await capture).success, true);
+  assert.equal((await pause).run.status, 'paused');
+  assert.equal((await status).run.status, 'paused');
+});
+
+test('Stop waits for an issued Downloads completion to settle even if it fails', async () => {
+  const b = captureBridge();
+  b.stored.catalogTakeoverRun.mode = 'capture-discovery';
+  b.sandbox.CONFIG.receiver.enabled = false;
+  b.sandbox.Blob = Blob;
+  b.sandbox.blobToDataUrl = async () => 'data:example';
+  b.sandbox.PageImageSaverHelpers.exportProductCapture = async (_payload, io) => {
+    await io.saveBytes('PageImageSaver/complete.json', new Uint8Array([1]));
+  };
+  let fail;
+  let startDownload;
+  const started = new Promise(resolve => { startDownload = resolve; });
+  b.sandbox.PageImageSaverHelpers.saveCaptureDownload = () => new Promise((_resolve, reject) => {
+    fail = reject;
+    startDownload();
+  });
+  const capture = b.dispatch(boundCapture(b));
+  await started;
+  let acknowledged = false;
+  const stop = b.dispatch({action: 'takeoverStop'}).then(reply => { acknowledged = true; return reply; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(b.stored.catalogTakeoverRun.status, 'stopped');
+  assert.equal(acknowledged, false);
+  fail(new Error('download interrupted'));
+  assert.match((await capture).error, /download interrupted/);
+  assert.equal((await stop).run.status, 'stopped');
+});
+
+test('receiver transport fallback cannot start after the bound page changes', async () => {
+  const b = captureBridge();
+  let exports = 0;
+  b.sandbox.PageImageSaverHelpers.exportProductCapture = async () => { exports++; };
+  b.sandbox.PageImageSaverHelpers.captureWithReceiver = async (_payload, _settings, io) => {
+    b.tab.url = red;
+    return io.download();
+  };
+  const result = await b.dispatch(boundCapture(b));
+  assert.equal(result.success, false);
+  assert.match(result.error, /tab URL changed/);
+  assert.equal(exports, 0);
+});
+
+test('bound Downloads completion rechecks ownership after converting bytes', async () => {
+  const b = captureBridge();
+  b.stored.catalogTakeoverRun.mode = 'capture-discovery';
+  b.sandbox.CONFIG.receiver.enabled = false;
+  b.sandbox.Blob = Blob;
+  const saved = [];
+  b.sandbox.blobToDataUrl = async () => {
+    b.controls.documentId = 'doc-reloaded';
+    return 'data:example';
+  };
+  b.sandbox.PageImageSaverHelpers.exportProductCapture = async (_payload, io) => {
+    await io.saveBytes('PageImageSaver/complete.json', new Uint8Array([1]));
+  };
+  b.sandbox.PageImageSaverHelpers.saveCaptureDownload = async (_chrome, _url, filename) => saved.push(filename);
+  const result = await b.dispatch(boundCapture(b));
+  assert.equal(result.success, false);
+  assert.match(result.error, /document changed/);
+  assert.deepEqual(saved, []);
 });
 
 // Real content inspector/listener → background transport → runner, with local DOM evidence.

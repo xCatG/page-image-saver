@@ -18,7 +18,7 @@ function chromeEvent(listeners = []) {
   };
 }
 
-test('processScreenshot saves locally when cloud storage is invalid', async () => {
+test('processScreenshot waits past five seconds for a local download when cloud storage is invalid', async () => {
   const listeners = [];
   const downloads = [];
   const openedTabs = [];
@@ -26,6 +26,10 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
   const notices = [];
   const logs = [];
   const downloadChanges = [];
+  const timeouts = new Map();
+  const completeDownload = id =>
+    downloadChanges.slice().forEach(listener => listener({id, state: {current: 'complete'}}));
+  let autoCompleteDownloads = false;
   const settings = {
     useS3: true,
     s3: {
@@ -65,8 +69,12 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
     decodeURIComponent,
     navigator: { userAgent: 'Chrome' },
     console: { log(...items) { logs.push(items); }, warn() {}, error() {} },
-    setTimeout: () => 1,
-    clearTimeout() {},
+    setTimeout(fn, ms) {
+      const id = Symbol();
+      timeouts.set(id, {fn, ms});
+      return id;
+    },
+    clearTimeout(id) { timeouts.delete(id); },
     chrome: {
       runtime: {
         onMessage: chromeEvent(listeners),
@@ -111,8 +119,7 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
           downloads.push(request);
           const id = downloads.length;
           callback(id);
-          setImmediate(() => downloadChanges.slice().forEach(listener =>
-            listener({id, state: {current: 'complete'}})));
+          if (autoCompleteDownloads) setImmediate(() => completeDownload(id));
         }
       }
     }
@@ -135,17 +142,20 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
     listener(message, { tab: { id: 1, windowId: 1 } }, response => responses.push(response));
   }
 
-  for (let i = 0; i < 5 && !responses.length; i++) {
-    await new Promise(resolve => setImmediate(resolve));
-  }
-
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(openedTabs.length, 0);
   assert.equal(downloads.length, 1);
   assert.equal(downloads[0].filename, 'Gold Evidence/shop.example.com/product.png');
+  for (const {fn, ms} of timeouts.values()) if (ms <= 5000) fn();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(responses, []);
+  completeDownload(1);
+  await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(JSON.parse(JSON.stringify(responses)), [
     { success: true, url: 'File saved' }
   ]);
   sandbox.downloadImage = async () => new Blob(['image'], {type: 'image/png'});
+  autoCompleteDownloads = true;
   const imageResult = await sandbox.processImage({url: 'https://shop.example.com/product.png'},
     {url: 'https://shop.example.com/products/one'});
   assert.equal(imageResult.success, true);
@@ -157,6 +167,85 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
   }
   assert.equal(notices.length, 1);
   assert.match(notices[0].message, /gallery readiness timeout/);
+});
+
+test('screenshot strips verify the active sender tab and discard a strip captured during a switch', async () => {
+  const activations = [];
+  const updates = [];
+  const url = 'https://shop.example.test/page';
+  const sender = {tab: {id: 1, windowId: 10}, frameId: 0, url};
+  let active = {id: 1, url};
+  let captures = 0;
+  let duringCapture = () => {};
+  const chrome = {
+    runtime: {lastError: null},
+    tabs: {
+      onActivated: chromeEvent(activations),
+      onUpdated: chromeEvent(updates),
+      query(options, callback) {
+        assert.equal(options.windowId, 10);
+        assert.equal(options.active, true);
+        callback([active]);
+      },
+      captureVisibleTab(windowId, _options, callback) {
+        assert.equal(windowId, 10);
+        captures++;
+        duringCapture();
+        callback('data:image/png;base64,YQ==');
+      }
+    }
+  };
+  const source = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8');
+  const sandbox = {chrome, PageImageSaverHelpers: helpers};
+  vm.createContext(sandbox);
+  for (const [from, to] of [
+    ['function chromeCallback', 'async function takeoverTabComplete'],
+    ['function takeoverSameUrl', 'async function takeoverOwnedTab'],
+    ['async function captureSenderVisibleTab', '// Handle image save requests']
+  ]) vm.runInContext(source.slice(source.indexOf(from), source.indexOf(to)), sandbox);
+  const capture = () => sandbox.captureSenderVisibleTab(sender);
+
+  assert.equal((await capture()).dataUrl, 'data:image/png;base64,YQ==');
+  active = {id: 2, url};
+  await assert.rejects(capture, /active tab or page changed/);
+  assert.equal(captures, 1);
+
+  active = {id: 1, url};
+  duringCapture = () => {
+    activations.forEach(listener => listener({tabId: 2, windowId: 10}));
+    activations.forEach(listener => listener({tabId: 1, windowId: 10}));
+  };
+  await assert.rejects(capture, /active tab or page changed/);
+  duringCapture = () => updates.forEach(listener => listener(1, {status: 'loading'}));
+  await assert.rejects(capture, /active tab or page changed/);
+  assert.equal(captures, 3);
+  assert.deepEqual(activations, []);
+  assert.deepEqual(updates, []);
+});
+
+test('screenshot UI requires a definitive success and displays runtime message errors', () => {
+  const notices = [];
+  let reply;
+  const runtime = {lastError: null, sendMessage(_message, callback) { callback(reply); }};
+  const source = fs.readFileSync(path.join(__dirname, '..', 'screenshot.js'), 'utf8');
+  const sandbox = {window: {location: {href: 'https://shop.example.test/page'}},
+    document: {title: 'Page'}, chrome: {runtime}};
+  vm.runInNewContext(source, sandbox);
+  const screenshot = sandbox.window.PageScreenshot;
+  screenshot.showSavingNotification = () => {};
+  screenshot.showCompletionNotification = (...args) => notices.push(args);
+
+  reply = {success: true, provisional: true};
+  screenshot.processScreenshot('data:image/png;base64,YQ==');
+  assert.equal(notices[0][0], false);
+  assert.match(notices[0][2], /completion was not confirmed/);
+  reply = {success: true, url: 'File saved'};
+  screenshot.processScreenshot('data:image/png;base64,YQ==');
+  assert.deepEqual(notices[1], [true, 'File saved']);
+  reply = undefined;
+  runtime.lastError = {message: 'The message port closed'};
+  screenshot.processScreenshot('data:image/png;base64,YQ==');
+  assert.deepEqual(notices[2], [false, null, 'The message port closed']);
 });
 
 test('selected image reports incomplete evidence when its JSON sidecar download fails', async () => {

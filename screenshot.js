@@ -193,12 +193,13 @@
         filename: filename,
         metadata: metadata
       }, response => {
-        if (response && response.success) {
+        const error = chrome.runtime.lastError?.message || response?.error;
+        if (response?.success && !response.provisional && !error) {
           // Show success notification
           this.showCompletionNotification(true, response.url);
         } else {
           // Show error notification
-          this.showCompletionNotification(false, null, response?.error);
+          this.showCompletionNotification(false, null, error || 'Screenshot save completion was not confirmed.');
         }
       });
     },
