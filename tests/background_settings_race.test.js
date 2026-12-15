@@ -76,7 +76,8 @@ function bridge(status = 'running') {
   sandbox.globalThis = sandbox;
   const source = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8')
     .replace("import './extension_helpers.js';", '')
-    .replace("import './takeover_runner.js';", '');
+    .replace("import './takeover_runner.js';", '')
+    .replace("import {putCloudObject} from './cloud_upload.mjs';", '');
   vm.runInNewContext(source, sandbox, {filename: 'background.js'});
   const flush = () => new Promise(resolve => setImmediate(resolve));
   return {chrome, stored, startup, installed, scheduled, alarms, requests, errors, flush, settingsChanges, createdTabs,

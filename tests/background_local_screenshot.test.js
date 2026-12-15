@@ -129,7 +129,8 @@ test('processScreenshot waits past five seconds for a local download when cloud 
   const backgroundPath = path.join(__dirname, '..', 'background.js');
   const source = fs.readFileSync(backgroundPath, 'utf8')
     .replace("import './extension_helpers.js';", '')
-    .replace("import './takeover_runner.js';", '');
+    .replace("import './takeover_runner.js';", '')
+    .replace("import {putCloudObject} from './cloud_upload.mjs';", '');
   vm.runInNewContext(source, sandbox, { filename: backgroundPath });
 
   const message = {
@@ -248,21 +249,26 @@ test('screenshot UI requires a definitive success and displays runtime message e
   assert.deepEqual(notices[2], [false, null, 'The message port closed']);
 });
 
-test('selected image reports incomplete evidence when its JSON sidecar download fails', async () => {
+test('selected image reports incomplete evidence when its JSON sidecar and cloud upload fail', async () => {
   const downloads = [];
   const listeners = [];
   const completionMessages = [];
   const downloadChanges = [];
   const settings = {
     useS3: true,
-    s3: { region: '', bucketName: '', folderPath: '', makePublic: false },
+    s3: { region: '', bucketName: 'sample-bucket', folderPath: '', makePublic: false },
     r2: { accountId: '', bucketName: '', folderPath: '', useApiToken: false, makePublic: false },
     local: { enabled: true, subfolderPerDomain: true, saveJson: true, baseFolder: 'Gold Evidence' },
-    retry: { enabled: true, maxRetries: 3, showNotification: true },
+    retry: { enabled: false, maxRetries: 3, showNotification: true },
     preserveFilenames: true, addMetadata: true, maxConcurrentUploads: 3,
     minFileSize: 0, useDomainFolders: true, progressUpdateInterval: 5
   };
+  let cloudAttempts = 0;
   const sandbox = {
+    putCloudObject: async () => {
+      cloudAttempts++;
+      throw new Error('S3 upload failed (HTTP 500)');
+    },
     PageImageSaverHelpers: helpers, PageImageSaverTakeover: require('../takeover_runner.js'),
     Blob, URL, Uint8Array, ArrayBuffer, atob, btoa, decodeURIComponent,
     navigator: { userAgent: 'Chrome' },
@@ -279,7 +285,7 @@ test('selected image reports incomplete evidence when its JSON sidecar download 
         sync: {
           get: (_key, callback) => callback({imageUploaderSettings: settings}),
         },
-        local: { get: (_key, callback) => callback({ failedUploads: [] }), set: (_value, callback) => { if (callback) callback(); } },
+        local: { get: (_key, callback) => callback({ failedUploads: [], imageUploaderCredentials: {credentials: {s3: {accessKeyId: 'fixture-key', secretAccessKey: 'fixture-secret'}}} }), set: (_value, callback) => { if (callback) callback(); } },
         onChanged: chromeEvent()
       },
       contextMenus: { removeAll: callback => callback(), create() {}, onClicked: chromeEvent() },
@@ -320,7 +326,8 @@ test('selected image reports incomplete evidence when its JSON sidecar download 
   const backgroundPath = path.join(__dirname, '..', 'background.js');
   const source = fs.readFileSync(backgroundPath, 'utf8')
     .replace("import './extension_helpers.js';", '')
-    .replace("import './takeover_runner.js';", '');
+    .replace("import './takeover_runner.js';", '')
+    .replace("import {putCloudObject} from './cloud_upload.mjs';", '');
   const context = vm.createContext(sandbox);
   vm.runInContext(source, context, { filename: backgroundPath });
 
@@ -338,6 +345,7 @@ test('selected image reports incomplete evidence when its JSON sidecar download 
   assert.match(result.error, /JSON sidecar.*disk write failed/i);
   assert.match(result.error, /image.*saved/i);
   assert.equal(result.results[0].fullPath, 'Gold Evidence/shop.example.com/one.jpg');
+  assert.equal(cloudAttempts, 1);
 
   const request = {
     action: 'saveImages',
@@ -359,4 +367,5 @@ test('selected image reports incomplete evidence when its JSON sidecar download 
     'Gold Evidence/shop.example.com/one.jpg');
   assert.match(completionMessages[0].error, /JSON sidecar/i);
   assert.doesNotMatch(completionMessages[0].error, /retry to complete evidence/i);
+  assert.equal(cloudAttempts, 2);
 });

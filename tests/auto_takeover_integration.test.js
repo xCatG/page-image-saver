@@ -343,7 +343,8 @@ async function integratedAuto(stage) {
   background.globalThis = background;
   vm.createContext(background);
   const prefix = backgroundSource.slice(0, backgroundSource.indexOf('// Product capture is always local.'))
-    .replace("import './extension_helpers.js';", '').replace("import './takeover_runner.js';", '');
+    .replace("import './extension_helpers.js';", '').replace("import './takeover_runner.js';", '')
+    .replace("import {putCloudObject} from './cloud_upload.mjs';", '');
   vm.runInContext(prefix, background);
   const captureStart = backgroundSource.indexOf('chrome.runtime.onMessage.addListener(',
     backgroundSource.indexOf('// Product capture is always local.'));

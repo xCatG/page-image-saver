@@ -108,7 +108,8 @@ function bridge() {
   const source = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8')
     .split('// Product capture is always local.')[0]
     .replace("import './extension_helpers.js';", '')
-    .replace("import './takeover_runner.js';", '');
+    .replace("import './takeover_runner.js';", '')
+    .replace("import {putCloudObject} from './cloud_upload.mjs';", '');
   vm.createContext(sandbox);
   vm.runInContext(source, sandbox, {filename: 'background.js'});
   return {io, tab, stored, controls, chrome, messages, webCompleted, webHeaders, tabUpdated,

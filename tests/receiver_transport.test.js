@@ -260,7 +260,8 @@ test('background capture message selects receiver without using cloud settings',
   sandbox.globalThis = sandbox;
   const source = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8')
     .replace("import './extension_helpers.js';", '')
-    .replace("import './takeover_runner.js';", '');
+    .replace("import './takeover_runner.js';", '')
+    .replace("import {putCloudObject} from './cloud_upload.mjs';", '');
   vm.runInNewContext(source, sandbox, {filename: 'background.js'});
   for (const listener of listeners) {
     listener({action: 'captureProductLocal', payload}, {tab: {id: 1}}, response => responses.push(response));
