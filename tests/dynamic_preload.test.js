@@ -11,14 +11,14 @@ const url = 'https://cdn.example.test/image.jpeg?width=1240';
 const preloadSelector = 'link[rel~="preload" i][as="image" i]';
 
 function loadDiscovery({preloaded = true, images = [], listed = false,
-  srcset = '', deferLoad = false, rejectFirst = false} = {}) {
-  const links = preloaded ? [{
+  srcset = '', deferLoad = false, rejectFirst = false, preloads} = {}) {
+  const links = preloads ?? (preloaded ? [{
     href: srcset ? '' : url,
     baseURI: 'https://cdn.example.test/articles/base.html',
     crossOrigin: 'anonymous',
     referrerPolicy: 'no-referrer',
     getAttribute: name => name === 'imagesrcset' ? srcset : null
-  }] : [];
+  }] : []);
   const document = {
     images,
     querySelectorAll(selector) {
@@ -63,6 +63,7 @@ function loadDiscovery({preloaded = true, images = [], listed = false,
   const acknowledgements = [];
   const scope = {
     document, console, URL, discoveredUrls: new Set(), dynamicImageObjs: [],
+    window: {matchMedia: query => ({matches: query === '(max-width: 600px)'})},
     currentFilteredImages: listed ? [{url}] : [],
     domainSettings: {minWidth: 50, minHeight: 50}, scheduleUpdateImageList() {},
     filenameFromUrl: () => 'image.jpeg',
@@ -129,6 +130,29 @@ test('nonpreloaded images keep the existing probe and URL deduplication', () => 
   assert.equal(injections.length, 0);
   assert.equal(scope.dynamicImageObjs.length, 1);
   assert.equal(scope.dynamicImageObjs[0].width, 100);
+});
+
+test('an inactive media preload leaves discovery on the ordinary image path', () => {
+  const {scope, isolatedLoads, injections} = loadDiscovery({
+    preloads: [{href: url, media: '(min-width: 601px)', crossOrigin: 'anonymous'}]
+  });
+  scope.handleDynamicImage(url);
+  assert.deepEqual(isolatedLoads, [url]);
+  assert.equal(injections.length, 0);
+  assert.equal(scope.dynamicImageObjs.length, 1);
+});
+
+test('a matching media preload supplies request settings when an inactive link comes first', async () => {
+  const {scope, pageLoads, isolatedLoads, acknowledgements} = loadDiscovery({
+    preloads: [
+      {href: url, media: '(min-width: 601px)', crossOrigin: 'anonymous', referrerPolicy: 'no-referrer'},
+      {href: url, media: '(max-width: 600px)', crossOrigin: 'use-credentials', referrerPolicy: 'origin'}
+    ]
+  });
+  scope.handleDynamicImage(url);
+  await Promise.all(acknowledgements);
+  assert.deepEqual(pageLoads, [{url, crossOrigin: 'use-credentials', referrerPolicy: 'origin'}]);
+  assert.deepEqual(isolatedLoads, []);
 });
 
 test('responsive preloads with a relative candidate reach the page probe without an href', async () => {

@@ -1232,7 +1232,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 // Process images in controlled batches
 async function processImagesInBatches(images, sourceInfo, tabId) {
-  images = globalThis.PageImageSaverHelpers.dedupeManualImages(images, sourceInfo?.url);
+  const variantsByImage = new Map();
+  images = globalThis.PageImageSaverHelpers.dedupeManualImages(images, sourceInfo?.url, variantsByImage);
   const results = [];
   let stoppedStatus = null;
   const batchSize = CONFIG.maxConcurrentUploads;
@@ -1347,7 +1348,16 @@ async function processImagesInBatches(images, sourceInfo, tabId) {
     // Send one final update even on error
     await sendProgressUpdate(true);
   }
-  const unattemptedUrls = stoppedStatus ? images.slice(totalCompleted).map(image => image.url) : [];
+  const unattemptedUrls = [];
+  if (stoppedStatus) {
+    const blocked = images[totalCompleted - 1];
+    for (const url of variantsByImage.get(blocked) ?? []) {
+      if (url !== blocked.url) unattemptedUrls.push(url);
+    }
+    for (const image of images.slice(totalCompleted)) {
+      unattemptedUrls.push(...(variantsByImage.get(image) ?? [image.url]));
+    }
+  }
   return {results, stoppedStatus, unattemptedUrls};
 }
 

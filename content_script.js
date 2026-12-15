@@ -161,6 +161,7 @@ function getExtensionFromContentType(contentType) {
     return typeMap[contentType.toLowerCase()] || '.jpg'; // Default to .jpg
 }
 function matchesImagePreload(link, url) {
+  if (link.media && !window.matchMedia(link.media).matches) return false;
   if (link.href === url) return true;
   const srcset = link.getAttribute('imagesrcset') || '';
   // A URL token can contain commas. A trailing comma ends a candidate

@@ -53,7 +53,7 @@ function runSaveQueue(statusByName, selectedNames, {sourceUrl = 'https://shop.ex
       fetch: async (url, options) => {
         fetches.push({url, method: options.method || 'GET'});
         const name = new URL(url).pathname.slice(1, -4);
-        const status = statusByName[name] || 200;
+        const status = statusByName[url] || statusByName[name] || 200;
         return {ok: status === 200, status, statusText: status === 404 ? '<fixture>' : '',
           blob: async () => {
             assert.equal(status, 200);
@@ -145,4 +145,43 @@ test('a stopped queue releases only pending deduplicated renditions', async () =
   assert.deepEqual(fetches.map(entry => entry.url), [large, blocked]);
   assert.deepEqual(Array.from(message.unattemptedUrls), [later]);
   assert.deepEqual([...state], [small, large]);
+});
+
+test('a stopped queue releases both variants of a group it never reached', async () => {
+  const site = 'https://www.agentprovocateur.com';
+  const original = `${site}/static/media/catalog/product/a/p/later.jpg`;
+  const small = `${site}/tco-images/unsafe/400x500/${original}`;
+  const large = `${site}/tco-images/unsafe/1200x1500/${original}`;
+  const blocked = imageUrl('blocked');
+  const {completion, state, fetches} = runSaveQueue({blocked: 429}, [], {
+    sourceUrl: `${site}/us_en/bra`,
+    images: [
+      {url: blocked},
+      {url: small, width: 400, height: 500},
+      {url: large, width: 1200, height: 1500}
+    ]
+  });
+  const message = await completion;
+  assert.deepEqual(fetches.map(entry => entry.url), [blocked]);
+  assert.deepEqual(new Set(message.unattemptedUrls), new Set([small, large]));
+  assert.deepEqual([...state], []);
+});
+
+test('a stop releases the failed rendition and the unattempted alias in its group', async () => {
+  const site = 'https://www.agentprovocateur.com';
+  const original = `${site}/static/media/catalog/product/a/p/blocked.jpg`;
+  const small = `${site}/tco-images/unsafe/400x500/${original}`;
+  const large = `${site}/tco-images/unsafe/1200x1500/${original}`;
+  const {completion, state, fetches} = runSaveQueue({[large]: 403}, [], {
+    sourceUrl: `${site}/us_en/bra`,
+    images: [
+      {url: small, width: 400, height: 500},
+      {url: large, width: 1200, height: 1500}
+    ]
+  });
+  const message = await completion;
+  assert.deepEqual(fetches.map(entry => entry.url), [large]);
+  assert.deepEqual(Array.from(message.failedUrls), [large]);
+  assert.deepEqual(Array.from(message.unattemptedUrls), [small]);
+  assert.deepEqual([...state], []);
 });

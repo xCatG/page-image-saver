@@ -221,7 +221,8 @@
   }
 
   // Manual saves only: preserve the selected proxy URL, grouping by evidenced original.
-  function dedupeManualImages(images, pageUrl) {
+  // For groups with multiple URLs, variantsByImage records them under the selected image.
+  function dedupeManualImages(images, pageUrl, variantsByImage) {
     let page;
     try { page = new URL(pageUrl); } catch (_) { return images; }
     if (page.origin !== 'https://www.agentprovocateur.com') return images;
@@ -243,9 +244,15 @@
       const width = dimension(image.width, dimensions?.[1]);
       const height = dimension(image.height, dimensions?.[2]);
       const area = width * height;
-      if (!chosen.has(key) || area > chosen.get(key).area) chosen.set(key, {image, area});
+      const selected = chosen.get(key);
+      const variants = selected?.variants ?? [];
+      variants.push(image.url);
+      if (!selected || area > selected.area) chosen.set(key, {image, area, variants});
     }
-    return Array.from(chosen.values(), row => row.image);
+    return Array.from(chosen.values(), ({image, variants}) => {
+      if (variants?.length > 1) variantsByImage?.set(image, variants);
+      return image;
+    });
   }
 
   function galleryNodeOriginal(node, config, doc) {
