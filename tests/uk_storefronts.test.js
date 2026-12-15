@@ -153,3 +153,25 @@ test('a fixed product queue reports missing product markers without inspecting l
   await assert.rejects(sandbox.inspectTakeoverPage(config, 'discovery'),
     /Discovery needs saved listing evidence/);
 });
+
+test('late structured data is captured, and a late challenge is not a product failure', async () => {
+  for (const challenge of [false, true]) {
+    const {config, sandbox, document, script} = loadFixture(rows[1]);
+    const complete = script.textContent;
+    script.textContent = '{}';
+    let now = 0;
+    sandbox.Date = {now: () => now};
+    sandbox.setTimeout = (resolve, ms) => {
+      now += ms;
+      if (now === 2000) {
+        if (challenge) document.title = 'Verify you are human';
+        else script.textContent = complete;
+      }
+      queueMicrotask(resolve);
+    };
+    const page = await sandbox.inspectTakeoverPage(config, 'capture-discovery', 'product');
+    assert.equal(page.kind, challenge ? 'challenge' : 'product');
+    assert.equal(now, 2000);
+    if (!challenge) assert.equal(page.imageCount, rows[1].images.length);
+  }
+});
