@@ -1059,8 +1059,18 @@
         declared.origin !== page.origin || declared.username || declared.password ||
         declared.pathname !== page.pathname || styles.length > 1 ||
         declared.searchParams.get('styleid') !== style) fail('structured product URL differs from the visited style');
-    if (!facts.color) fail('missing structured colour');
     facts.product_id = style;
+    if (!facts.color?.trim()) {
+      const nameColor = facts.name.match(/^.+ - (.*)$/)?.[1].trim();
+      const title = document.title.split(/ \| Pour Moi(?:\s|$)/, 2);
+      const titleColor = title.length === 2 && title[0].match(/^.+ in (.*)$/)?.[1].trim();
+      if (!nameColor || nameColor !== titleColor) fail('missing structured colour');
+      facts.color = nameColor;
+      evidence.fact_source = 'microdata';
+      evidence.microdata = {name: facts.name, sku: facts.sku, productID: style, color: nameColor,
+        offers: {price: facts.offers.price, priceCurrency: facts.offers.currency},
+        field_sources: {color: 'Product JSON-LD name suffix confirmed by the page title'}};
+    }
     return evidence;
   }
 
