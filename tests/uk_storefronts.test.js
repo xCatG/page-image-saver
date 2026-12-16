@@ -150,8 +150,19 @@ test('Pour Moi accepts a full colour containing " in " at the end of the title',
   script.textContent = JSON.stringify({...product, name: 'Roxanne Bra - Black in Bloom'});
   document.title = 'Roxanne Bra in Black in Bloom | Pour Moi Clothing';
   assert.equal(sandbox.capturePageProductEvidence(config).facts.color, 'Black in Bloom');
+  for (const name of ['Roxanne Bra - Bloom', 'Other Bra - Black in Bloom']) {
+    script.textContent = JSON.stringify({...product, name});
+    assert.throws(() => sandbox.capturePageProductEvidence(config), /missing structured colour/);
+  }
+  script.textContent = JSON.stringify({...product, name: 'Roxanne Bra - Black in Bloom'});
   document.title = 'Roxanne Bra in Blue in Bloom | Pour Moi Clothing';
   assert.throws(() => sandbox.capturePageProductEvidence(config), /missing structured colour/);
+});
+
+test('Pour Moi trims whitespace around the title before comparing the name', () => {
+  const {config, sandbox, document} = loadFixture(roxanne);
+  document.title = ' ' + document.title.replace(' | Pour Moi', '  | Pour Moi');
+  assert.equal(sandbox.capturePageProductEvidence(config).facts.color, 'Black/Red/Pink');
 });
 
 test('Pour Moi uses the last separators when structured colour is empty', () => {

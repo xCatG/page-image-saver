@@ -1067,11 +1067,13 @@
       if (selectJsonLdProduct(evidence.jsonld) !== raw) fail('missing structured colour');
       const sku = facts.sku.trim();
       if (!sku) fail('missing title, SKU or USD offer');
-      const nameColor = facts.name.match(/^.+ - (.*)$/)?.[1].trim();
+      const separator = facts.name.lastIndexOf(' - ');
+      if (separator < 0) fail('missing structured colour');
+      const nameStem = facts.name.slice(0, separator).trim();
+      const nameColor = facts.name.slice(separator + ' - '.length).trim();
       const title = document.title.split(/ \| Pour Moi(?:\s|$)/, 2);
-      const suffix = ` in ${nameColor}`;
-      if (!nameColor || title.length !== 2 || title[0].length <= suffix.length ||
-          !title[0].endsWith(suffix)) fail('missing structured colour');
+      if (!nameStem || !nameColor || title.length !== 2 ||
+          title[0].trim() !== `${nameStem} in ${nameColor}`) fail('missing structured colour');
       facts.name = facts.name.trim();
       facts.sku = sku;
       facts.color = nameColor;
