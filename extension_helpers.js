@@ -98,9 +98,7 @@
       && !target.isContentEditable && !['INPUT', 'TEXTAREA', 'SELECT'].includes(tag);
   }
 
-  function captureProductFromJsonLd(scriptTexts) {
-    const empty = {name: null, sku: null, product_id: null, color: null,
-      offers: {price: null, currency: null}};
+  function selectJsonLdProduct(jsonld) {
     const candidates = [];
     function collectProducts(value) {
       if (Array.isArray(value)) {
@@ -112,16 +110,21 @@
         if (value['@graph']) collectProducts(value['@graph']);
       }
     }
-    for (const script of scriptTexts) {
-      let parsed;
-      try { parsed = JSON.parse(script); } catch (_) { continue; }
-      collectProducts(parsed);
-    }
-    const raw = candidates.find(item => {
+    collectProducts(jsonld);
+    return candidates.find(item => {
       const offer = Array.isArray(item.offers) ? item.offers[0] : item.offers;
       return item.name && offer?.price != null && offer?.priceCurrency;
     }) || candidates[0];
-    if (!raw) return empty;
+  }
+
+  function captureProductFromJsonLd(scriptTexts) {
+    const jsonld = [];
+    for (const script of scriptTexts) {
+      try { jsonld.push(JSON.parse(script)); } catch (_) { continue; }
+    }
+    const raw = selectJsonLdProduct(jsonld);
+    if (!raw) return {name: null, sku: null, product_id: null, color: null,
+      offers: {price: null, currency: null}};
     const offer = Array.isArray(raw.offers) ? raw.offers[0] : raw.offers;
     const text = value => value == null ? null : String(value);
     return {name: text(raw.name), sku: text(raw.sku), product_id: text(raw.productID),
@@ -1061,15 +1064,24 @@
         declared.searchParams.get('styleid') !== style) fail('structured product URL differs from the visited style');
     facts.product_id = style;
     if (!facts.color?.trim()) {
+      if (selectJsonLdProduct(evidence.jsonld) !== raw) fail('missing structured colour');
+      const sku = facts.sku.trim();
+      if (!sku) fail('missing title, SKU or USD offer');
       const nameColor = facts.name.match(/^.+ - (.*)$/)?.[1].trim();
       const title = document.title.split(/ \| Pour Moi(?:\s|$)/, 2);
-      const titleColor = title.length === 2 && title[0].match(/^.+ in (.*)$/)?.[1].trim();
-      if (!nameColor || nameColor !== titleColor) fail('missing structured colour');
+      const suffix = ` in ${nameColor}`;
+      if (!nameColor || title.length !== 2 || title[0].length <= suffix.length ||
+          !title[0].endsWith(suffix)) fail('missing structured colour');
+      facts.name = facts.name.trim();
+      facts.sku = sku;
       facts.color = nameColor;
       evidence.fact_source = 'microdata';
       evidence.microdata = {name: facts.name, sku: facts.sku, productID: style, color: nameColor,
         offers: {price: facts.offers.price, priceCurrency: facts.offers.currency},
-        field_sources: {color: 'Product JSON-LD name suffix confirmed by the page title'}};
+        field_sources: {name: 'Product JSON-LD name', sku: 'Product JSON-LD sku',
+          productID: 'Visited URL styleid confirmed by Product JSON-LD url',
+          color: 'Product JSON-LD name suffix confirmed by the page title',
+          price: 'Product JSON-LD offer price', priceCurrency: 'Product JSON-LD offer priceCurrency'}};
     }
     return evidence;
   }

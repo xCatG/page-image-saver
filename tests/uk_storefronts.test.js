@@ -106,7 +106,52 @@ test('Pour Moi captures Roxanne with matching name and page-title colours', asyn
   assert.equal(state.payload.product.color, 'Black/Red/Pink');
   assert.equal(state.payload.jsonld.jsonld[0].color, undefined);
   assert.equal(state.payload.jsonld.microdata.color, 'Black/Red/Pink');
-  assert.match(state.payload.jsonld.microdata.field_sources.color, /Product JSON-LD name.*page title/i);
+  const evidence = state.payload.jsonld;
+  assert.equal(evidence.fact_source, 'microdata');
+  assert.deepEqual(evidence.microdata.field_sources, {
+    name: 'Product JSON-LD name',
+    sku: 'Product JSON-LD sku',
+    productID: 'Visited URL styleid confirmed by Product JSON-LD url',
+    color: 'Product JSON-LD name suffix confirmed by the page title',
+    price: 'Product JSON-LD offer price',
+    priceCurrency: 'Product JSON-LD offer priceCurrency'
+  });
+});
+
+test('Pour Moi rejects fallback from an earlier graph Product with a different URL', () => {
+  const {config, sandbox, document, script} = loadFixture(roxanne);
+  const product = JSON.parse(script.textContent);
+  const other = {textContent: JSON.stringify({'@graph': [
+    {...product, url: roxanne.url.replace(/roxanne[^/]+/, 'other-bra'), name: 'Other Bra - Blue', sku: 'OTHER'}
+  ]})};
+  script.textContent = JSON.stringify({...product, color: 'Red'});
+  document.title = 'Other Bra in Blue | Pour Moi Clothing';
+  const queryAll = document.querySelectorAll;
+  document.querySelectorAll = selector => selector === 'script[type="application/ld+json"]'
+    ? [other, script] : queryAll(selector);
+  assert.throws(() => sandbox.capturePageProductEvidence(config), /missing structured colour/);
+});
+
+test('Pour Moi trims the fallback SKU for the receiver', () => {
+  const {config, sandbox, script} = loadFixture(roxanne);
+  const product = JSON.parse(script.textContent);
+  product.sku = ` ${product.sku} `;
+  script.textContent = JSON.stringify(product);
+  const fallback = sandbox.capturePageProductEvidence(config);
+  assert.equal(fallback.facts.sku, '22510.895');
+  assert.equal(fallback.microdata.sku, fallback.facts.sku);
+  script.textContent = JSON.stringify({...product, color: 'Red'});
+  assert.equal(sandbox.capturePageProductEvidence(config).facts.sku, product.sku);
+});
+
+test('Pour Moi accepts a full colour containing " in " at the end of the title', () => {
+  const {config, sandbox, document, script} = loadFixture(roxanne);
+  const product = JSON.parse(script.textContent);
+  script.textContent = JSON.stringify({...product, name: 'Roxanne Bra - Black in Bloom'});
+  document.title = 'Roxanne Bra in Black in Bloom | Pour Moi Clothing';
+  assert.equal(sandbox.capturePageProductEvidence(config).facts.color, 'Black in Bloom');
+  document.title = 'Roxanne Bra in Blue in Bloom | Pour Moi Clothing';
+  assert.throws(() => sandbox.capturePageProductEvidence(config), /missing structured colour/);
 });
 
 test('Pour Moi uses the last separators when structured colour is empty', () => {
