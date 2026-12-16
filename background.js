@@ -1,10 +1,15 @@
 import './extension_helpers.js';
+import './receiver_transport.js';
 import './takeover_runner.js';
+import {putCloudObject} from './cloud_upload.mjs';
 
 const TAKEOVER_ALARM = 'catalog-takeover-step';
 const takeoverHttpStatus = new Map();
 const takeoverBlockedStatus = new Map();
 const takeoverBlockedWaiters = new Map();
+const takeoverPublications = new Set();
+let takeoverStopping = false;
+let takeoverStopRevision = 0;
 function observeTakeoverHttp(details) {
   if (details.type === 'main_frame' && Number.isInteger(details.tabId)) {
     takeoverHttpStatus.set(details.tabId, details.statusCode);
@@ -73,8 +78,42 @@ function takeoverSameUrl(actual, expected) {
 }
 
 async function takeoverOwnedTab(binding) {
-  const state = await chromeCallback(callback => chrome.storage.local.get('catalogTakeoverTabId', callback));
-  const run = await takeoverIo.read();
+  if (takeoverStopping) throw new Error('take-over run/tab binding changed');
+  const stopRevision = takeoverStopRevision;
+  let navigated = false;
+  function onRemoved(tabId) {
+    if (tabId === binding.tabId) navigated = true;
+  }
+  function onUpdated(tabId, info) {
+    if (info.status === 'loading' || info.url !== undefined) onRemoved(tabId);
+  }
+  chrome.tabs.onUpdated.addListener(onUpdated);
+  chrome.tabs.onRemoved.addListener(onRemoved);
+  try {
+    const run = await readTakeoverBinding(binding);
+    if (navigated) throw new Error('take-over document changed during capture');
+    if (stopRevision !== takeoverStopRevision) throw new Error('take-over run/tab binding changed');
+    return run;
+  } finally {
+    chrome.tabs.onUpdated.removeListener(onUpdated);
+    chrome.tabs.onRemoved.removeListener(onRemoved);
+  }
+}
+
+async function readTakeoverBinding(binding) {
+  const expectedUrl = binding.documentUrl || binding.expectedUrl;
+  const tab = await chromeCallback(callback => chrome.tabs.get(binding.tabId, callback));
+  if (tab?.pendingUrl || !takeoverSameUrl(tab?.url, expectedUrl)) {
+    throw new Error('take-over tab URL changed');
+  }
+  const document = await takeoverMessage(binding.tabId, {action: 'takeoverDocumentCheck'});
+  if (!binding.documentId || document.documentId !== binding.documentId ||
+      !takeoverSameUrl(document.url, expectedUrl)) {
+    throw new Error('take-over document changed during capture');
+  }
+  const state = await chromeCallback(callback =>
+    chrome.storage.local.get(['catalogTakeoverTabId', 'catalogTakeoverRun'], callback));
+  const run = state.catalogTakeoverRun;
   if (state.catalogTakeoverTabId !== binding.tabId || run?.status !== 'running' ||
       run.generation !== binding.generation || run.current?.phase !== 'product' ||
       run.current.url !== binding.expectedUrl ||
@@ -84,11 +123,15 @@ async function takeoverOwnedTab(binding) {
       run.current.binding.selectedColor !== binding.selectedColor) {
     throw new Error('take-over run/tab binding changed');
   }
-  const tab = await chromeCallback(callback => chrome.tabs.get(binding.tabId, callback));
-  if (!takeoverSameUrl(tab?.url, binding.documentUrl || binding.expectedUrl)) {
-    throw new Error('take-over tab URL changed');
-  }
-  return tab;
+  return run;
+}
+
+function trackTakeoverPublication(publication) {
+  if (takeoverStopping) throw new Error('take-over run/tab binding changed');
+  if (takeoverPublications.has(publication)) return;
+  takeoverPublications.add(publication);
+  const settled = () => takeoverPublications.delete(publication);
+  void publication.then(settled, settled);
 }
 
 async function assertAutoCaptureAllowed(sender) {
@@ -114,6 +157,7 @@ const takeoverIo = {
     setTimeout(() => { void tickAfterSettingsReady().catch(console.error); }, Math.max(0, when - Date.now()));
   },
   clearAlarm: async () => chrome.alarms.clear(TAKEOVER_ALARM),
+  checkReceiver: mode => checkTakeoverReceiver(mode, CONFIG.receiver),
   load: async (url, options = {}) => {
     const old = await chromeCallback(callback => chrome.storage.local.get('catalogTakeoverTabId', callback));
     let tab = null;
@@ -148,20 +192,32 @@ const takeoverIo = {
     await takeoverOwnedTab(binding);
     const reply = await takeoverMessage(binding.tabId, {action: 'takeoverCapture', scope, binding});
     await takeoverOwnedTab(binding);
-    const current = await takeoverMessage(binding.tabId, {action: 'takeoverDocumentCheck'});
-    if (current.documentId !== binding.documentId || !takeoverSameUrl(current.url, binding.documentUrl || url)) {
-      throw new Error('take-over document changed during capture');
-    }
     return reply.result;
   },
   verify: async identity => {
     await requireSettingsReady();
     if (CONFIG.receiver?.enabled !== true) throw new Error('local receiver is unavailable for verification');
-    return globalThis.PageImageSaverHelpers.captureWithReceiver({identity}, CONFIG.receiver,
+    const receiver = requireReceiverCredentials(CONFIG.receiver);
+    return globalThis.PageImageSaverReceiverTransport.captureWithReceiver({identity}, receiver,
       {fetch: (...args) => fetch(...args), verifyOnly: true});
   }
 };
 const takeoverRunner = globalThis.PageImageSaverTakeover.createTakeoverRunner(takeoverIo);
+
+function requireReceiverCredentials(receiver) {
+  const errors = globalThis.PageImageSaverHelpers.validateReceiverSettings(receiver);
+  if (errors.token) throw new Error('Enter a valid receiver token in extension settings on this device.');
+  if (errors.url) throw new Error(errors.url);
+  return receiver;
+}
+
+function checkTakeoverReceiver(mode, receiver) {
+  if (mode === 'discovery') return;
+  if (receiver?.enabled === true) requireReceiverCredentials(receiver);
+  else if (mode !== 'capture-discovery')
+    throw new Error('Configure the local receiver before Take over; verified skips require it.');
+}
+
 let takeoverRecovery;
 function recoverTakeover() {
   if (!takeoverRecovery) takeoverRecovery = requireSettingsReady().then(() => takeoverRunner.recover?.())
@@ -170,6 +226,7 @@ function recoverTakeover() {
 }
 async function tickAfterSettingsReady() {
   await recoverTakeover();
+  await requireSettingsReady();
   return takeoverRunner.tick();
 }
 
@@ -201,10 +258,36 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
   if (info.status === 'loading') clearFeedForTab(tabId);
 });
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (['getUploaderSettings', 'saveUploaderSettings', 'saveReceiverSettings'].includes(message.action)) {
+    if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('settings.html')) return false;
+    const handle = async () => {
+      if (message.action === 'getUploaderSettings') return getCurrentSettings();
+      try {
+        const settings = await settingsStore.update(current => {
+          if (message.action === 'saveUploaderSettings' &&
+              JSON.stringify(message.previous) !== JSON.stringify(current)) {
+            throw new Error('Settings changed. Reload the settings page and try again.');
+          }
+          const updated = message.action === 'saveReceiverSettings'
+            ? {...current, receiver: message.receiver} : message.settings;
+          if (typeof updated?.receiver?.enabled !== 'boolean') throw new Error('Invalid storage settings.');
+          const errors = settingsHelpers.validateReceiverSettings(updated.receiver);
+          if (Object.keys(errors).length) throw new Error(Object.values(errors).join(' '));
+          return updated;
+        });
+        return message.action === 'saveUploaderSettings' ? settings : undefined;
+      } finally {
+        invalidateSettings();
+      }
+    };
+    handle().then(settings => sendResponse({success: true, settings}),
+      error => sendResponse({success: false, error: error.message}));
+    return true;
+  }
   // Probe unsaved options in the same worker context as real captures.
   if (message.action === 'testReceiverConnection') {
     if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL('settings.html')) return false;
-    globalThis.PageImageSaverHelpers.testReceiverConnection(message.receiver, {
+    globalThis.PageImageSaverReceiverTransport.testReceiverConnection(message.receiver, {
       origin: `chrome-extension://${chrome.runtime.id}`
     }).then(sendResponse, () => sendResponse({success: false, message: 'Receiver test failed.'}));
     return true;
@@ -284,10 +367,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       await globalThis.PageImageSaverHelpers.saveCaptureDownload(chrome, dataUrl, filename);
       return run;
     }
-    if (message.action === 'takeoverPause') return takeoverRunner.pause();
-    if (message.action === 'takeoverStop') return takeoverRunner.stop();
+    if (message.action === 'takeoverPause' || message.action === 'takeoverStop') {
+      takeoverStopping = true;
+      takeoverStopRevision++;
+      try {
+        const run = await (message.action === 'takeoverPause' ? takeoverRunner.pause() : takeoverRunner.stop());
+        // A publication already sent may finish. Wait for its client-side
+        // outcome before acknowledging the control, without holding up capture I/O.
+        await Promise.allSettled(takeoverPublications);
+        return run;
+      } finally {
+        takeoverStopping = false;
+      }
+    }
     if (message.action === 'takeoverResume') {
       await requireSettingsReady();
+      const paused = await takeoverRunner.read();
+      if (paused?.status === 'paused') checkTakeoverReceiver(paused.mode, CONFIG.receiver);
       const run = await takeoverRunner.resume();
       void tickAfterSettingsReady().catch(console.error);
       return run;
@@ -296,15 +392,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const preview = await takeoverRunner.read();
     if (message.mode && message.mode !== (preview?.mode || 'capture'))
       throw new Error('Please preview the selected mode before Take over.');
-    if (!['discovery', 'capture-discovery'].includes(preview?.mode) && CONFIG.receiver?.enabled !== true) {
-      throw new Error('Configure the local receiver before Take over; verified skips require it.');
-    }
+    checkTakeoverReceiver(preview?.mode, CONFIG.receiver);
     const run = await takeoverRunner.start();
     void tickAfterSettingsReady().catch(console.error);
     return run;
   };
   // The host check and the runner's read/write must be one ordered transition.
-  const request = message.action === 'takeoverStatus' ? handle() : queueTakeoverControl(handle);
+  const request = message.action === 'takeoverStatus' && !takeoverStopping ? handle() : queueTakeoverControl(handle);
   request.then(run => sendResponse({success: true, run, summary: globalThis.PageImageSaverTakeover.summarizeTakeover(run)}))
     .catch(error => sendResponse({success: false, error: String(error?.message || error)}));
   return true;
@@ -322,8 +416,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message.action !== 'captureProductLocal') return false;
   const helpers = globalThis.PageImageSaverHelpers;
+  const binding = message.runBinding;
   const assertCaptureAuthority = async () => {
     if (message.autoPageLoad) await assertAutoCaptureAllowed(sender);
+    if (binding) return takeoverOwnedTab(binding);
   };
   const fetchImage = async url => {
     await assertCaptureAuthority();
@@ -333,36 +429,42 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return {bytes, contentType: response.headers?.get?.('content-type') || null,
       fetched_url: response.url};
   };
-  const download = () => helpers.exportProductCapture(message.payload, {
-    fetchImage,
-    saveBytes: async (filename, bytes) => {
-      await assertCaptureAuthority();
-      const dataUrl = await blobToDataUrl(new Blob([bytes], {type: 'application/octet-stream'}));
-      await assertCaptureAuthority();
-      await helpers.saveCaptureDownload(chrome, dataUrl, filename);
-    }
-  });
+  const download = async () => {
+    await assertCaptureAuthority();
+    return helpers.exportProductCapture(message.payload, {
+      fetchImage,
+      saveBytes: async (filename, bytes) => {
+        const dataUrl = await blobToDataUrl(new Blob([bytes], {type: 'application/octet-stream'}));
+        await assertCaptureAuthority();
+        if (binding && filename.endsWith('/complete.json')) trackTakeoverPublication(save);
+        await helpers.saveCaptureDownload(chrome, dataUrl, filename);
+      }
+    });
+  };
   const save = (async () => {
     await requireSettingsReady();
-    await assertCaptureAuthority();
-    if (message.runBinding) {
-      const binding = message.runBinding;
-      const identity = message.payload?.identity;
-      const run = await takeoverIo.read();
-      if (sender.tab?.id !== binding.tabId ||
-          (!takeoverSameUrl(sender.url || sender.tab?.url, binding.documentUrl || binding.expectedUrl) &&
-           !takeoverSameUrl(sender.url || sender.tab?.url, binding.expectedUrl)) ||
-          !globalThis.PageImageSaverTakeover.captureIdentityMatches(
-            identity, run, binding.expectedUrl, run.current?.binding?.selectedColor ?? null)) {
+    if (binding && (sender.tab?.id !== binding.tabId ||
+        (!takeoverSameUrl(sender.url || sender.tab?.url, binding.documentUrl || binding.expectedUrl) &&
+         !takeoverSameUrl(sender.url || sender.tab?.url, binding.expectedUrl)))) {
+      throw new Error('take-over capture sender or identity mismatch');
+    }
+    const run = await assertCaptureAuthority();
+    if (binding) {
+      if (!globalThis.PageImageSaverTakeover.captureIdentityMatches(
+        message.payload?.identity, run, binding.expectedUrl, binding.selectedColor ?? null)) {
         throw new Error('take-over capture sender or identity mismatch');
       }
-      await takeoverOwnedTab(binding);
-      if (CONFIG.receiver?.enabled !== true && (await takeoverIo.read())?.mode !== 'capture-discovery')
+      if (CONFIG.receiver?.enabled !== true && run.mode !== 'capture-discovery')
         throw new Error('take-over receiver is not configured');
     }
-    return CONFIG.receiver?.enabled === true
-      ? helpers.captureWithReceiver(message.payload, CONFIG.receiver, {
-        fetch: async (...args) => { await assertCaptureAuthority(); return fetch(...args); },
+    const receiver = CONFIG.receiver;
+    return receiver?.enabled === true
+      ? globalThis.PageImageSaverReceiverTransport.captureWithReceiver(message.payload, requireReceiverCredentials(receiver), {
+        fetch: async (url, options) => {
+          await assertCaptureAuthority();
+          if (binding && url.endsWith('/v1/completion')) trackTakeoverPublication(save);
+          return fetch(url, options);
+        },
         fetchImage, download
       })
       : download().then(record => ({storage: 'downloads', status: 'published', record}));
@@ -403,8 +505,25 @@ function isTrackingPixel(url) {
   return trackingPatterns.some(pattern => url.includes(pattern));
 }
 
+const redirectedImageRequests = new Map();
+const imageRequestFilter = {urls: ['<all_urls>'], types: ['image']};
+chrome.webRequest.onBeforeRedirect.addListener(details => {
+  if (!/^https?:/.test(details.redirectUrl)) {
+    redirectedImageRequests.delete(details.requestId);
+    return;
+  }
+  if (details.tabId >= 0 && !redirectedImageRequests.has(details.requestId)) {
+    redirectedImageRequests.set(details.requestId, details.url);
+  }
+}, imageRequestFilter);
+chrome.webRequest.onErrorOccurred.addListener(details => {
+  redirectedImageRequests.delete(details.requestId);
+}, imageRequestFilter);
+
 // Listen to all network requests and notify content scripts of dynamic image or video loads
 chrome.webRequest.onCompleted.addListener((details) => {
+  const originalUrl = redirectedImageRequests.get(details.requestId);
+  redirectedImageRequests.delete(details.requestId);
   // Only forward requests from valid tabs
   if (details.tabId >= 0 && details.url) {
     if (details.type === 'image') {
@@ -430,6 +549,7 @@ chrome.webRequest.onCompleted.addListener((details) => {
       chrome.tabs.sendMessage(details.tabId, {
         action: 'dynamicImageLoaded',
         url: details.url,
+        ...(originalUrl && {originalUrl}),
         timestamp: details.timeStamp
       }, () => {
         if (chrome.runtime.lastError) {
@@ -454,92 +574,49 @@ chrome.webRequest.onCompleted.addListener((details) => {
   urls: ["<all_urls>"]
 }, ['responseHeaders']);
 
-// Default configuration (will be overridden by user settings)
+const settingsHelpers = globalThis.PageImageSaverHelpers;
+const settingsStore = settingsHelpers.createSettingsStore(chrome);
+let CONFIG;
+let settingsReady;
+let settingsGeneration = 0;
 
-
-const DEFAULT_CONFIG = {
-  // Set to true to use S3, false to use R2
-  useS3: true,
-  
-  // For S3 configuration
-  s3: {
-    region: '',
-    bucketName: '',
-    folderPath: 'web-images/',
-    accessKeyId: '',
-    secretAccessKey: '',
-    makePublic: false
-  },
-  
-  // For R2 configuration
-  r2: {
-    accountId: '',
-    bucketName: '',
-    folderPath: 'web-images/',
-    useApiToken: false,
-    accessKeyId: '',
-    secretAccessKey: '',
-    apiToken: '',
-    makePublic: false
-  },
-  
-  // Local download settings - disabled by default
-  local: {
-    enabled: false,
-    subfolderPerDomain: false,
-    saveJson: false,
-    baseFolder: 'PageImageSaver'
-  },
-  
-  // Retry settings
-  retry: {
-    enabled: true,
-    maxRetries: 3,
-    showNotification: true
-  },
-  
-  // General settings
-  preserveFilenames: true, // Try to preserve original filenames when possible
-  addMetadata: true, // Add metadata about the source page
-  maxConcurrentUploads: 10, // Process more images in parallel (was 3)
-  minFileSize: 5 * 1024, // Minimum file size in bytes (5KB default)
-  useDomainFolders: true, // Organize images by domain in subfolders
-  progressUpdateInterval: 5 // How many images to process before sending progress update
-};
-
-// Store the current configuration (will be loaded from storage)
-let CONFIG = { ...DEFAULT_CONFIG };
-
-// Receiver decisions must wait for the initial settings read. A storage error
-// settles the gate and leaves persisted capture evidence untouched.
-let settingsLoadError = null;
-let settingsChanged = false;
-const settingsReady = new Promise(resolve => {
-  chrome.storage.sync.get('imageUploaderSettings', result => {
-    if (chrome.runtime.lastError && !settingsChanged) {
-      settingsLoadError = new Error(chrome.runtime.lastError.message || 'settings unavailable');
-    } else if (!settingsChanged && result?.imageUploaderSettings) {
-      CONFIG = result.imageUploaderSettings;
-      console.log('Settings loaded from storage');
-    } else if (!settingsChanged) {
-      console.log('No saved settings found, using defaults');
-    }
-    resolve();
-  });
-});
-async function requireSettingsReady() {
-  await settingsReady;
-  if (settingsLoadError) throw settingsLoadError;
+function invalidateSettings() {
+  settingsGeneration++;
+  settingsReady = null;
 }
 
-// Listen for settings changes
-chrome.storage.onChanged.addListener((changes, namespace) => {
-  if (namespace === 'sync' && changes.imageUploaderSettings) {
-    settingsChanged = true;
-    settingsLoadError = null;
-    CONFIG = changes.imageUploaderSettings.newValue;
-    console.log('Settings updated');
+function loadCurrentSettings() {
+  if (!settingsReady) {
+    const pending = settingsStore.read();
+    settingsReady = pending;
+    void pending.catch(() => {
+      if (settingsReady === pending) settingsReady = null;
+    });
   }
+  return settingsReady;
+}
+
+async function requireSettingsReady() {
+  let generation;
+  do {
+    generation = settingsGeneration;
+    try {
+      const settings = await loadCurrentSettings();
+      if (generation === settingsGeneration) CONFIG = settings;
+    } catch (error) {
+      if (generation === settingsGeneration) throw error;
+    }
+  } while (generation !== settingsGeneration);
+}
+
+async function getCurrentSettings() {
+  await requireSettingsReady();
+  return CONFIG;
+}
+
+chrome.storage.onChanged.addListener((changes, namespace) => {
+  if ((namespace === 'sync' && changes[settingsHelpers.SETTINGS_KEY]) ||
+      (namespace === 'local' && changes[settingsHelpers.CREDENTIALS_KEY])) invalidateSettings();
 });
 
 // Open settings page when extension is installed or updated
@@ -594,32 +671,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId === 'openSettings') {
     chrome.tabs.create({ url: 'settings.html' });
   } else if (info.menuItemId === 'retryUploads') {
-    // Show the number of failed uploads first
-    chrome.storage.local.get({failedUploads: []}, (result) => {
-      const failedUploads = result.failedUploads || [];
-      
-      if (failedUploads.length === 0) {
-        chrome.notifications.create({
-          type: 'basic',
-          iconUrl: 'icons/48.png',
-          title: 'Retry Uploads',
-          message: 'No failed uploads found to retry.',
-          priority: 2
-        });
-      } else {
-        // Confirm retry with the user
-        chrome.notifications.create({
-          type: 'basic',
-          iconUrl: 'icons/48.png',
-          title: 'Retry Uploads',
-          message: `Found ${failedUploads.length} failed uploads. Retrying...`,
-          priority: 2
-        });
-        
-        // Start the retry process
-        retryFailedUploads();
-      }
-    });
+    void retryFailedUploads();
   } else if (info.menuItemId === 'edgeFilenameMode') {
     // Toggle a flag in storage for Edge mode
     chrome.storage.local.get(['edgeMode'], (result) => {
@@ -742,7 +794,7 @@ chrome.action.onClicked.addListener(tab => {
         // Inject content script manually
         chrome.scripting.executeScript({
           target: {tabId: tab.id},
-          files: ['extension_helpers.js', 'html2canvas.min.js', 'screenshot.js', 'content_script.js']
+          files: ['extension_helpers.js', 'screenshot.js', 'content_script.js']
         }).then(() => {
           // Wait a moment for the script to initialize
           setTimeout(() => {
@@ -796,7 +848,7 @@ chrome.commands.onCommand.addListener(command => {
             // Inject content script manually
             chrome.scripting.executeScript({
               target: {tabId: tab.id},
-              files: ['extension_helpers.js', 'html2canvas.min.js', 'screenshot.js', 'content_script.js']
+              files: ['extension_helpers.js', 'screenshot.js', 'content_script.js']
             }).then(() => {
               // Wait a moment for script to initialize
               setTimeout(() => {
@@ -847,8 +899,59 @@ function readPreloadedImageDimensions(url, crossOrigin, referrerPolicy) {
   });
 }
 
+async function captureSenderVisibleTab(sender) {
+  const {id: tabId, windowId} = sender.tab || {};
+  if (!Number.isInteger(tabId) || !Number.isInteger(windowId) || sender.frameId !== 0) {
+    throw new Error('Screenshot capture requires a top-level page tab.');
+  }
+
+  let changed = false;
+  function onActivated(active) {
+    if (active.windowId === windowId && active.tabId !== tabId) changed = true;
+  }
+  function onUpdated(id, info) {
+    if (id === tabId && (info.status === 'loading' || info.url !== undefined)) changed = true;
+  }
+  async function assertActive() {
+    const [active] = await chromeCallback(callback =>
+      chrome.tabs.query({active: true, windowId}, callback));
+    if (changed || active?.id !== tabId || active.pendingUrl || !takeoverSameUrl(active.url, sender.url)) {
+      throw new Error('Screenshot capture stopped because the active tab or page changed.');
+    }
+  }
+
+  // Check each strip and discard pixels if activation or navigation changed
+  // while Chrome was capturing, even if the original tab is active again.
+  chrome.tabs.onActivated.addListener(onActivated);
+  chrome.tabs.onUpdated.addListener(onUpdated);
+  try {
+    await assertActive();
+    const response = await new Promise(resolve => {
+      chrome.tabs.captureVisibleTab(windowId, {format: 'png', quality: 100}, dataUrl => {
+        resolve(globalThis.PageImageSaverHelpers.buildCaptureVisibleTabResponse(chrome.runtime.lastError, dataUrl));
+      });
+    });
+    await assertActive();
+    return response;
+  } finally {
+    chrome.tabs.onActivated.removeListener(onActivated);
+    chrome.tabs.onUpdated.removeListener(onUpdated);
+  }
+}
+
 // Handle image save requests
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (['saveImages', 'processScreenshot', 'testConnection'].includes(message.action)) {
+    requireSettingsReady().then(
+      () => handleMediaMessage(message, sender, sendResponse),
+      () => sendResponse({success: false, error: 'Could not load storage settings. Try again.'})
+    ).catch(() => sendResponse({success: false, error: 'Could not start the storage operation.'}));
+    return true;
+  }
+  return handleMediaMessage(message, sender, sendResponse);
+});
+
+function handleMediaMessage(message, sender, sendResponse) {
   if (message.action === 'probePreloadedImage') {
     if (!sender.tab || !sender.documentId || typeof message.url !== 'string' ||
         !/^https?:\/\//i.test(message.url)) return false;
@@ -1029,14 +1132,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     
     return true; // Keep the message channel open for async response
   } else if (message.action === 'captureVisibleTab') {
-    // Capture the visible part of the tab
-    chrome.tabs.captureVisibleTab(
-      sender.tab.windowId,
-      { format: 'png', quality: 100 },
-      dataUrl => {
-        sendResponse(globalThis.PageImageSaverHelpers.buildCaptureVisibleTabResponse(chrome.runtime.lastError, dataUrl));
-      }
-    );
+    captureSenderVisibleTab(sender).then(sendResponse, error => sendResponse({error: error.message}));
     return true; // Keep the message channel open for async response
   } else if (message.action === 'processScreenshot') {
     // Handle screenshot upload
@@ -1082,9 +1178,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
     }
     
-    console.log('Processing screenshot with current config:', {...CONFIG,
-      receiver: CONFIG.receiver ? {...CONFIG.receiver, token: '[redacted]'} : CONFIG.receiver});
-    
     const promises = [];
     
     if (CONFIG.local && CONFIG.local.enabled) {
@@ -1110,26 +1203,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
     }
     
-    // Set a timeout to ensure sendResponse happens even if processing takes too long
-    const responseTimeout = setTimeout(() => {
-      console.warn('Screenshot processing took too long, sending preliminary response');
-      sendResponse({
-        success: true,
-        provisional: true,
-        message: 'Processing started, check notifications for completion'
-      });
-    }, 5000); // 5 second timeout
-    
     // Wait for all operations to complete
-    Promise.all(promises)
+    Promise.allSettled(promises)
       .then(results => {
-        // Clear the timeout
-        clearTimeout(responseTimeout);
-        
         console.log('Screenshot save operations completed:', results);
         
         // Filter successful results
-        const successfulResults = results.filter(r => r && r.success);
+        const successfulResults = results.filter(r => r.status === 'fulfilled' && r.value?.success)
+          .map(r => r.value);
+        const saveError = results.find(r => r.status === 'fulfilled' && !r.value?.success && r.value?.error)
+          ?.value.error || results.find(r => r.status === 'rejected')?.reason?.message ||
+          'Failed to save screenshot';
         console.log('Successful operations:', successfulResults.length);
         
         try {
@@ -1141,7 +1225,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           } else {
             sendResponse({
               success: false,
-              error: 'Failed to save screenshot'
+              error: saveError
             });
           }
         } catch (responseError) {
@@ -1161,16 +1245,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
               type: 'basic',
               iconUrl: 'icons/48.png',
               title: 'Screenshot Error',
-              message: 'Failed to save screenshot. Please check settings.',
+              message: saveError,
               priority: 2
             });
           }
         }
       })
       .catch(error => {
-        // Clear the timeout
-        clearTimeout(responseTimeout);
-        
         console.error('Error processing screenshot:', error);
         
         try {
@@ -1209,7 +1290,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }, 10000); // 10 second timeout
     
     // Use the provided settings for this test instead of the global CONFIG
-    testUploadToStorage(testBlob, testFilename, { type: 'test' }, { test: true }, testSettings)
+    uploadCloudObject(testBlob, testFilename, {type: 'test'}, {test: true}, testSettings)
       .then(result => {
         // Clear the timeout
         clearTimeout(responseTimeout);
@@ -1259,7 +1340,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     
     return true; // Keep the message channel open for async response
   }
-});
+}
 
 // Process images in controlled batches
 async function processImagesInBatches(images, sourceInfo, tabId) {
@@ -1446,9 +1527,6 @@ async function processImage(image, sourceInfo) {
       }
     }
     
-    console.log('Processing image with current config:', {...CONFIG,
-      receiver: CONFIG.receiver ? {...CONFIG.receiver, token: '[redacted]'} : CONFIG.receiver});
-    
     const promises = [];
     
     if (CONFIG.local && CONFIG.local.enabled) {
@@ -1561,7 +1639,7 @@ async function processImage(image, sourceInfo) {
         results: successfulResults 
       };
     } else {
-      throw new Error('All save operations failed');
+      throw new Error(results.find(result => result?.error)?.error || 'All save operations failed');
     };
   } catch (error) {
     console.error(`Error processing ${image.url}:`, error);
@@ -1813,383 +1891,60 @@ function buildStoragePath(baseFolderPath, filename, domain, useDomainFolders) {
   return folderPath + filename;
 }
 
-// Upload to storage (S3 or R2)
+const CLOUD_RETRY_DEFAULTS = {enabled: true, showNotification: true, maxRetries: 3};
+
+// Only normal image and screenshot saves enqueue failures. Return the failure
+// as a result so the caller can still report its local downloads.
 async function uploadToStorage(blob, filename, imageInfo, sourceInfo, domain = '') {
-  // Choose the upload method based on config
-  if (CONFIG.useS3) {
-    return await uploadToS3(blob, filename, imageInfo, sourceInfo, CONFIG, domain);
-  } else {
+  const settings = CONFIG;
+  waitingNormalUploads++;
+  return withRetryQueue(async () => {
+    waitingNormalUploads--;
+    const upload = {filename, imageInfo, sourceInfo, settings, domain};
+    const key = retryKey(upload);
+    let queue;
     try {
-      debugLog('Attempting to upload to R2...');
-      return await uploadToR2(blob, filename, imageInfo, sourceInfo, CONFIG, domain);
+      ({queue} = await readRetryQueue());
+      // Persist retirement before the PUT so a failed storage write or worker
+      // restart cannot replay stale bytes over a successful replacement.
+      if (queue.has(key)) {
+        queue.delete(key);
+        await writeRetryQueue(queue.values());
+      }
+    } catch {
+      const error = 'Cloud upload paused because the retry queue could not be checked or updated.';
+      retryNotice('Cloud Upload Paused', error);
+      return {success: false, error};
+    }
+
+    try {
+      return await uploadCloudObject(blob, filename, imageInfo, sourceInfo, settings, domain);
     } catch (error) {
-      // Local saving fallback removed, just re-throw the error
-      debugLog('R2 upload failed, no fallback available');
-      throw error;
-    }
-  }
-}
-
-// Test upload for connection testing
-async function testUploadToStorage(blob, filename, imageInfo, sourceInfo, settings) {
-  // Domain is not relevant for test uploads
-  const domain = '';
-  
-  // Choose the upload method based on provided settings
-  if (settings.useS3) {
-    return await uploadToS3(blob, filename, imageInfo, sourceInfo, settings, domain);
-  } else {
-    return await uploadToR2(blob, filename, imageInfo, sourceInfo, settings, domain);
-  }
-}
-
-// Upload to AWS S3
-async function uploadToS3(blob, filename, imageInfo, sourceInfo, settings, domain = '') {
-  // Get the settings for this upload
-  const s3Config = settings.s3;
-  const addMetadata = settings.addMetadata;
-  const useDomainFolders = settings.useDomainFolders;
-  
-  // Check credentials
-  if (!s3Config.accessKeyId || !s3Config.secretAccessKey || !s3Config.bucketName) {
-    throw new Error('Missing S3 credentials or bucket name');
-  }
-  
-  const fullPath = buildStoragePath(s3Config.folderPath, filename, domain, useDomainFolders);
-
-  try {
-    // Import AWS SDK modules dynamically
-    const { S3Client, PutObjectCommand } = await import('https://cdn.jsdelivr.net/npm/@aws-sdk/client-s3@3.400.0/+esm');
-    
-    // Create S3 client
-    const client = new S3Client({
-      region: s3Config.region || 'us-east-1',
-      credentials: {
-        accessKeyId: s3Config.accessKeyId,
-        secretAccessKey: s3Config.secretAccessKey
+      if (!(settings.retry?.enabled ?? CLOUD_RETRY_DEFAULTS.enabled)) {
+        return {success: false, error: error.message};
       }
-    });
-
-    // Create metadata object if needed
-    const metadata = {};
-    if (addMetadata && sourceInfo) {
-      // Add source information
-      if (sourceInfo.url) {
-        metadata['source-url'] = sourceInfo.url;
-      }
-      
-      if (sourceInfo.title) {
-        metadata['source-title'] = sourceInfo.title;
-      }
-      
-      metadata['upload-date'] = sourceInfo.timestamp || new Date().toISOString();
-      
-      // Add alt text metadata if available
-      if (imageInfo && imageInfo.alt && imageInfo.alt !== 'No description') {
-        metadata['alt-text'] = imageInfo.alt;
-      }
-      
-      // Add image dimensions if available
-      if (imageInfo && imageInfo.naturalWidth && imageInfo.naturalHeight) {
-        metadata['width'] = imageInfo.naturalWidth.toString();
-        metadata['height'] = imageInfo.naturalHeight.toString();
-      } else if (imageInfo && imageInfo.width && imageInfo.height) {
-        metadata['width'] = imageInfo.width.toString();
-        metadata['height'] = imageInfo.height.toString();
-      }
-    }
-
-    // Prepare upload command
-    const command = new PutObjectCommand({
-      Bucket: s3Config.bucketName,
-      Key: fullPath,
-      Body: blob,
-      ContentType: blob.type,
-      ACL: s3Config.makePublic ? 'public-read' : 'private',
-      Metadata: metadata
-    });
-
-    // Execute upload
-    await client.send(command);
-    
-    // Construct the URL to the uploaded file
-    let fileUrl;
-    if (s3Config.makePublic) {
-      // Public URL format
-      fileUrl = `https://${s3Config.bucketName}.s3.${s3Config.region || 'us-east-1'}.amazonaws.com/${fullPath}`;
-    } else {
-      // For private objects, we just return a placeholder
-      fileUrl = `s3://${s3Config.bucketName}/${fullPath}`;
-    }
-
-    return {
-      url: fileUrl,
-      size: blob.size,
-      type: blob.type,
-      path: fullPath,
-      bucket: s3Config.bucketName,
-      sourceInfo: addMetadata ? sourceInfo : null
-    };
-  } catch (error) {
-    console.error('S3 upload error:', error);
-    throw new Error(`S3 upload failed: ${error.message}`);
-  }
-}
-
-// Upload to Cloudflare R2
-async function uploadToR2(blob, filename, imageInfo, sourceInfo, settings, domain = '', retryCount = 0) {
-  // Get the settings for this upload
-  const r2Config = settings.r2;
-  const addMetadata = settings.addMetadata;
-  const useDomainFolders = settings.useDomainFolders;
-  
-  // Max number of retries
-  const MAX_RETRIES = 3;
-  
-  const fullPath = buildStoragePath(r2Config.folderPath, filename, domain, useDomainFolders);
-
-  try {
-    let result;
-    
-    // Handle different authentication methods
-    if (r2Config.useApiToken) {
-      debugLog(`Using R2 API Token method (retry attempt: ${retryCount})`);
       try {
-        result = await uploadToR2WithToken(blob, fullPath, imageInfo, sourceInfo, settings);
-        if (!result.success) {
-          throw new Error(result.error || 'API token upload failed');
-        }
-      } catch (tokenError) {
-        debugLog('API Token upload failed:', tokenError);
-        
-        // Check if we should retry due to Cloudflare error
-        if (tokenError.message && tokenError.message.includes('520') && retryCount < MAX_RETRIES) {
-          debugLog(`Cloudflare 520 error detected. Retrying (${retryCount + 1}/${MAX_RETRIES})...`);
-          // Wait with exponential backoff before retrying
-          const backoffTime = Math.pow(2, retryCount) * 1000; // 1s, 2s, 4s
-          await new Promise(resolve => setTimeout(resolve, backoffTime));
-          return uploadToR2(blob, filename, imageInfo, sourceInfo, settings, domain, retryCount + 1);
-        }
-        
-        // Try the keys method as a fallback if available
-        if (r2Config.accessKeyId && r2Config.secretAccessKey) {
-          debugLog('Attempting fallback to API Keys method since API Token failed');
-          result = await uploadToR2WithKeys(blob, fullPath, imageInfo, sourceInfo, settings);
-        } else {
-          // Save the failed upload info to retry later
-          saveFailedUpload(blob, filename, imageInfo, sourceInfo, settings, domain, tokenError.message);
-          throw tokenError; // Re-throw if we can't use the fallback
-        }
+        await appendFailedUpload(queue, blob, upload);
+      } catch (storageError) {
+        const quota = /quota/i.test(storageError.message);
+        const message = quota
+          ? 'Cloud upload failed. Browser storage is full, so this upload was not queued for retry.'
+          : 'Cloud upload failed. Could not store the upload for retry.';
+        retryNotice(quota ? 'Cloud Retry Storage Full' : 'Cloud Retry Save Failed', message);
+        return {success: false, error: message};
       }
-    } else {
-      debugLog('Using R2 API Keys method');
-      result = await uploadToR2WithKeys(blob, fullPath, imageInfo, sourceInfo, settings);
+      if (settings.retry?.showNotification ?? CLOUD_RETRY_DEFAULTS.showNotification) {
+        retryNotice('Upload Failed', 'A cloud upload failed. You can retry it from the extension menu.');
+      }
+      return {success: false, error: error.message};
     }
-    
-    return result;
-  } catch (error) {
-    debugLog('R2 upload error:', error);
-    
-    // Check if we should retry
-    if (error.message && error.message.includes('520') && retryCount < MAX_RETRIES) {
-      debugLog(`Cloudflare 520 error detected. Retrying (${retryCount + 1}/${MAX_RETRIES})...`);
-      // Wait with exponential backoff before retrying
-      const backoffTime = Math.pow(2, retryCount) * 1000; // 1s, 2s, 4s
-      await new Promise(resolve => setTimeout(resolve, backoffTime));
-      return uploadToR2(blob, filename, imageInfo, sourceInfo, settings, domain, retryCount + 1);
-    }
-    
-    // Save the failed upload info to retry later
-    saveFailedUpload(blob, filename, imageInfo, sourceInfo, settings, domain, error.message);
-    
-    throw new Error(`R2 upload failed: ${error.message}`);
-  }
+  });
 }
 
-// Upload to R2 using API Keys (S3-compatible)
-async function uploadToR2WithKeys(blob, fullPath, imageInfo, sourceInfo, settings) {
-  const r2Config = settings.r2;
-  const addMetadata = settings.addMetadata;
-  
-  // Check credentials
-  if (!r2Config.accessKeyId || !r2Config.secretAccessKey || !r2Config.bucketName || !r2Config.accountId) {
-    throw new Error('Missing R2 credentials, account ID, or bucket name');
-  }
-
-  try {
-    // Import AWS SDK modules dynamically (R2 uses S3-compatible API)
-    const { S3Client, PutObjectCommand } = await import('https://cdn.jsdelivr.net/npm/@aws-sdk/client-s3@3.400.0/+esm');
-    
-    // Create R2 client
-    const client = new S3Client({
-      region: 'auto', // R2 doesn't use regions in the same way as S3
-      endpoint: `https://${r2Config.accountId}.r2.cloudflarestorage.com`,
-      credentials: {
-        accessKeyId: r2Config.accessKeyId,
-        secretAccessKey: r2Config.secretAccessKey
-      }
-    });
-
-    // Create metadata object if needed
-    const metadata = {};
-    if (addMetadata && sourceInfo) {
-      // Add source information
-      if (sourceInfo.url) {
-        metadata['source-url'] = sourceInfo.url;
-      }
-      
-      if (sourceInfo.title) {
-        metadata['source-title'] = sourceInfo.title;
-      }
-      
-      metadata['upload-date'] = sourceInfo.timestamp || new Date().toISOString();
-      
-      // Add alt text metadata if available
-      if (imageInfo && imageInfo.alt && imageInfo.alt !== 'No description') {
-        metadata['alt-text'] = imageInfo.alt;
-      }
-      
-      // Add image dimensions if available
-      if (imageInfo && imageInfo.naturalWidth && imageInfo.naturalHeight) {
-        metadata['width'] = imageInfo.naturalWidth.toString();
-        metadata['height'] = imageInfo.naturalHeight.toString();
-      } else if (imageInfo && imageInfo.width && imageInfo.height) {
-        metadata['width'] = imageInfo.width.toString();
-        metadata['height'] = imageInfo.height.toString();
-      }
-    }
-
-    // Prepare upload command
-    const command = new PutObjectCommand({
-      Bucket: r2Config.bucketName,
-      Key: fullPath,
-      Body: blob,
-      ContentType: blob.type,
-      // R2 doesn't support ACLs directly, but we'll include for compatibility
-      ACL: r2Config.makePublic ? 'public-read' : 'private',
-      Metadata: metadata
-    });
-
-    // Execute upload
-    await client.send(command);
-    
-    // Construct the URL to the uploaded file
-    let fileUrl;
-    if (r2Config.makePublic) {
-      // Public URL format - this will vary depending on your R2 setup
-      // You might need to use a custom domain or Cloudflare Workers to serve public content
-      fileUrl = `https://${r2Config.bucketName}.${r2Config.accountId}.r2.cloudflarestorage.com/${fullPath}`;
-    } else {
-      // For private objects, we just return a placeholder
-      fileUrl = `r2://${r2Config.bucketName}/${fullPath}`;
-    }
-
-    return {
-      url: fileUrl,
-      size: blob.size,
-      type: blob.type,
-      path: fullPath,
-      bucket: r2Config.bucketName,
-      sourceInfo: addMetadata ? sourceInfo : null
-    };
-  } catch (error) {
-    console.error('R2 upload error with API keys:', error);
-    throw new Error(`R2 upload failed: ${error.message}`);
-  }
-}
-
-// Upload to R2 using Cloudflare API Token
-async function uploadToR2WithToken(blob, fullPath, imageInfo, sourceInfo, settings) {
-  const r2Config = settings.r2;
-  const addMetadata = settings.addMetadata;
-  
-  // Check credentials
-  if (!r2Config.apiToken || !r2Config.bucketName || !r2Config.accountId) {
-    throw new Error('Missing R2 API token, account ID, or bucket name');
-  }
-
-  try {
-    // For API token upload, we need to use Cloudflare's direct upload endpoint
-    const endpoint = `https://api.cloudflare.com/client/v4/accounts/${r2Config.accountId}/r2/buckets/${r2Config.bucketName}/objects/${encodeURIComponent(fullPath)}`;
-    
-    // Define headers with proper handling for non-ASCII characters
-    const headers = {
-      'Authorization': `Bearer ${r2Config.apiToken}`,
-      'Content-Type': blob.type || 'application/octet-stream'
-    };
-    
-    // Process metadata with proper encoding for non-ASCII characters
-    if (addMetadata && sourceInfo) {
-      // Add metadata as x-amz-meta-* headers with proper encoding
-      if (sourceInfo.url) {
-        headers['x-amz-meta-source-url'] = encodeURIComponent(sourceInfo.url);
-      }
-      
-      if (sourceInfo.title) {
-        // Encode title to handle non-ASCII characters
-        headers['x-amz-meta-source-title'] = encodeURIComponent(sourceInfo.title);
-      }
-      
-      if (sourceInfo.timestamp) {
-        headers['x-amz-meta-upload-date'] = sourceInfo.timestamp;
-      }
-      
-      // Add metadata for alt text if available
-      if (imageInfo && imageInfo.alt) {
-        headers['x-amz-meta-alt-text'] = encodeURIComponent(imageInfo.alt);
-      }
-      
-      // Add image dimensions if available
-      if (imageInfo && imageInfo.naturalWidth && imageInfo.naturalHeight) {
-        headers['x-amz-meta-width'] = imageInfo.naturalWidth.toString();
-        headers['x-amz-meta-height'] = imageInfo.naturalHeight.toString();
-      } else if (imageInfo && imageInfo.width && imageInfo.height) {
-        headers['x-amz-meta-width'] = imageInfo.width.toString();
-        headers['x-amz-meta-height'] = imageInfo.height.toString();
-      }
-    }
-    
-    debugLog('R2 Upload using simplified headers');
-    
-    // Execute the upload directly using fetch
-    const response = await fetch(endpoint, {
-      method: 'PUT',
-      headers: headers,
-      body: blob
-    });
-    
-    // Handle the response
-    if (!response.ok) {
-      const errorData = await response.text();
-      throw new Error(`Failed to upload to R2: ${response.status} ${response.statusText} - ${errorData}`);
-    }
-    
-    // Construct the URL to the uploaded file
-    let fileUrl;
-    if (r2Config.makePublic) {
-      // Public URL format - requires a Cloudflare Worker or R2 public access enabled
-      fileUrl = `https://${r2Config.bucketName}.${r2Config.accountId}.r2.dev/${fullPath}`;
-    } else {
-      // For private objects, we just return a placeholder
-      fileUrl = `r2://${r2Config.bucketName}/${fullPath}`;
-    }
-    
-    return {
-      success: true,
-      url: fileUrl,
-      size: blob.size,
-      type: blob.type,
-      path: fullPath,
-      bucket: r2Config.bucketName,
-      sourceInfo: addMetadata ? sourceInfo : null
-    };
-  } catch (error) {
-    console.error('R2 upload error with API token:', error);
-    return {
-      success: false,
-      error: `R2 upload failed: ${error.message}`
-    };
-  }
+function uploadCloudObject(blob, filename, imageInfo, sourceInfo, settings, domain = '') {
+  const target = settings.useS3 ? settings.s3 : settings.r2;
+  const path = buildStoragePath(target.folderPath, filename, domain, settings.useDomainFolders);
+  return putCloudObject(blob, path, imageInfo, sourceInfo, settings);
 }
 
 // Dedicated debug logging function that ensures visibility in console
@@ -2205,208 +1960,163 @@ function debugLog(message, data) {
 }
 
 // Check if the configuration is valid for cloud storage operations
-function isConfigValid() {
-  if (CONFIG.useS3) {
-    return !!(CONFIG.s3.accessKeyId && CONFIG.s3.secretAccessKey && CONFIG.s3.bucketName);
-  } else {
-    if (CONFIG.r2.useApiToken) {
-      return !!(CONFIG.r2.apiToken && CONFIG.r2.bucketName && CONFIG.r2.accountId);
-    } else {
-      return !!(CONFIG.r2.accessKeyId && CONFIG.r2.secretAccessKey && CONFIG.r2.bucketName && CONFIG.r2.accountId);
+function isConfigValid(settings = CONFIG) {
+  const {s3, r2} = settings;
+  if (settings.useS3) {
+    return !!(s3?.accessKeyId && s3.secretAccessKey && s3.bucketName);
+  }
+  return !!(r2?.bucketName && r2.accountId &&
+    (r2.useApiToken ? r2.apiToken : r2.accessKeyId && r2.secretAccessKey));
+}
+
+let retryQueueTail = Promise.resolve();
+let activeRetry;
+let waitingNormalUploads = 0;
+
+function withRetryQueue(operation) {
+  const result = retryQueueTail.then(operation);
+  retryQueueTail = result.catch(() => {});
+  return result;
+}
+
+// Allowlist fields before writing both new and legacy entries. The saved
+// destination stays fixed while credentials are resolved for each retry run.
+function retryEntry(entry) {
+  const {filename, dataUrl, imageInfo, sourceInfo, domain, settings} = entry || {};
+  if (typeof filename !== 'string' || typeof dataUrl !== 'string' ||
+      !dataUrl.startsWith('data:') || typeof settings?.useS3 !== 'boolean') return null;
+  const provider = settings.useS3 ? 's3' : 'r2';
+  const target = settings[provider];
+  if (typeof target?.bucketName !== 'string' || !target.bucketName) return null;
+  const string = value => typeof value === 'string' ? value : undefined;
+  const number = value => Number.isFinite(value) ? value : undefined;
+  return {
+    filename, dataUrl, domain: string(domain),
+    imageInfo: imageInfo && {
+      alt: string(imageInfo.alt), width: number(imageInfo.width), height: number(imageInfo.height),
+      naturalWidth: number(imageInfo.naturalWidth), naturalHeight: number(imageInfo.naturalHeight)
+    },
+    sourceInfo: sourceInfo && {
+      url: string(sourceInfo.url), title: string(sourceInfo.title), timestamp: string(sourceInfo.timestamp)
+    },
+    settings: {
+      useS3: settings.useS3, addMetadata: !!settings.addMetadata, useDomainFolders: !!settings.useDomainFolders,
+      [provider]: {
+        bucketName: target.bucketName, folderPath: string(target.folderPath), makePublic: !!target.makePublic,
+        ...(settings.useS3 ? {region: string(target.region)} :
+          {accountId: string(target.accountId), useApiToken: !!target.useApiToken})
+      }
+    },
+    retryCount: Number.isInteger(entry.retryCount) && entry.retryCount >= 0 ? entry.retryCount : 0
+  };
+}
+
+function retryKey({settings, filename, domain}) {
+  const target = settings.useS3 ? settings.s3 : settings.r2;
+  const path = buildStoragePath(target.folderPath, filename, domain, settings.useDomainFolders);
+  return JSON.stringify([settings.useS3, settings.useS3 ? target.region || 'us-east-1' : target.accountId,
+    target.bucketName, path]);
+}
+
+async function readRetryQueue() {
+  const {failedUploads} = await chromeCallback(done => chrome.storage.local.get({failedUploads: []}, done));
+  const queue = new Map();
+  for (const value of Array.isArray(failedUploads) ? failedUploads : []) {
+    const entry = retryEntry(value);
+    if (entry) {
+      const key = retryKey(entry);
+      queue.delete(key);
+      queue.set(key, entry);
     }
   }
+  return {queue, failedUploads};
 }
 
-// Functions for handling failed uploads and retries
-function saveFailedUpload(blob, filename, imageInfo, sourceInfo, settings, domain, errorMessage) {
-  if (!CONFIG.retry.enabled) return; // Don't save if retry is disabled
-  
-  // Convert blob to a data URL
-  blobToDataURL(blob).then(dataUrl => {
-    // Create a compressed entry to save
-    const uploadEntry = {
-      timestamp: Date.now(),
-      filename: filename,
-      dataUrl: dataUrl,
-      imageInfo: imageInfo,
-      sourceInfo: sourceInfo,
-      settings: {
-        useS3: settings.useS3,
-        s3: settings.useS3 ? {
-          region: settings.s3.region,
-          bucketName: settings.s3.bucketName,
-          folderPath: settings.s3.folderPath,
-          accessKeyId: "***", // Don't store sensitive info
-          secretAccessKey: "***",
-          makePublic: settings.s3.makePublic
-        } : null,
-        r2: !settings.useS3 ? {
-          accountId: settings.r2.accountId,
-          bucketName: settings.r2.bucketName,
-          folderPath: settings.r2.folderPath,
-          useApiToken: settings.r2.useApiToken,
-          accessKeyId: "***", // Don't store sensitive info
-          secretAccessKey: "***",
-          apiToken: "***",
-          makePublic: settings.r2.makePublic
-        } : null,
-        addMetadata: settings.addMetadata,
-        useDomainFolders: settings.useDomainFolders
-      },
-      domain: domain,
-      error: errorMessage,
-      retryCount: 0
-    };
-    
-    // Save to storage
-    chrome.storage.local.get({failedUploads: []}, (result) => {
-      const failedUploads = result.failedUploads || [];
-      failedUploads.push(uploadEntry);
-      
-      // Limit number of saved failed uploads (keep most recent 50)
-      if (failedUploads.length > 50) {
-        failedUploads.splice(0, failedUploads.length - 50);
-      }
-      
-      chrome.storage.local.set({failedUploads: failedUploads}, () => {
-        console.log('Failed upload saved for later retry');
-        
-        // Show notification if enabled
-        if (CONFIG.retry.showNotification) {
-          chrome.notifications.create({
-            type: 'basic',
-            iconUrl: 'icons/48.png', // Use an icon that definitely exists
-            title: 'Upload Failed',
-            message: `The image "${filename}" failed to upload (${errorMessage}). You can retry from the extension menu.`,
-            priority: 2
-          });
-        }
-      });
-    });
-  }).catch(error => {
-    console.error('Error saving failed upload:', error);
-  });
+function writeRetryQueue(entries) {
+  return chromeCallback(done => chrome.storage.local.set({failedUploads: [...entries]}, done));
 }
 
-// Retry all failed uploads
-async function retryFailedUploads() {
-  try {
-    // Get current settings
-    const settings = await new Promise((resolve) => {
-      chrome.storage.sync.get('imageUploaderSettings', (result) => {
-        resolve(result.imageUploaderSettings || CONFIG);
-      });
-    });
-    
-    // Get failed uploads
-    const result = await new Promise((resolve) => {
-      chrome.storage.local.get({failedUploads: []}, (result) => {
-        resolve(result);
-      });
-    });
-    
-    const failedUploads = result.failedUploads || [];
-    
-    if (failedUploads.length === 0) {
-      // Show notification if there's nothing to retry
-      chrome.notifications.create({
-        type: 'basic',
-        iconUrl: 'icons/48.png',
-        title: 'Retry Uploads',
-        message: 'No failed uploads found to retry.',
-        priority: 2
-      });
+function retryNotice(title, message) {
+  chrome.notifications.create({type: 'basic', iconUrl: 'icons/48.png', title, message, priority: 2});
+}
+
+async function appendFailedUpload(queue, blob, upload) {
+  const dataUrl = await blobToDataUrl(blob);
+  const entry = retryEntry({...upload, dataUrl});
+  if (!entry) throw new Error('Invalid cloud retry entry');
+  await writeRetryQueue([...queue.values(), entry].slice(-50));
+}
+
+function retryScope(settings) {
+  const {useS3, useDomainFolders} = settings;
+  const target = useS3 ? settings.s3 : settings.r2;
+  if (!target) return null;
+  return JSON.stringify([useS3, target.bucketName, target.folderPath || '',
+    !!target.makePublic, !!useDomainFolders,
+    useS3 ? target.region || 'us-east-1' : target.accountId,
+    !useS3 && !!target.useApiToken]);
+}
+
+function retryFailedUploads() {
+  if (activeRetry) return activeRetry;
+  activeRetry = withRetryQueue(async () => {
+    const {queue, failedUploads} = await readRetryQueue();
+    const entries = [...queue.values()];
+    if (JSON.stringify(failedUploads) !== JSON.stringify(entries)) {
+      await writeRetryQueue(entries);
+    }
+    if (!entries.length) {
+      retryNotice('Retry Uploads', 'No failed uploads found to retry.');
       return;
     }
-    
-    // Show progress notification
-    chrome.notifications.create({
-      type: 'basic',
-      iconUrl: 'icons/48.png',
-      title: 'Retrying Uploads',
-      message: `Attempting to retry ${failedUploads.length} failed uploads...`,
-      priority: 2
-    });
-    
-    // Track successful and failed retries
-    let successCount = 0;
-    let failureCount = 0;
+
+    const current = await getCurrentSettings();
+    const currentScope = retryScope(current);
+    const hasCredentials = isConfigValid(current);
+    retryNotice('Retrying Uploads', `Checking ${entries.length} failed uploads.`);
     const stillFailed = [];
-    
-    // Process in batches
+    let succeeded = 0;
+    let failed = 0;
+    let unavailable = 0;
     const batchSize = 3;
-    for (let i = 0; i < failedUploads.length; i += batchSize) {
-      const batch = failedUploads.slice(i, i + batchSize);
-      
-      // Process each batch
-      await Promise.all(batch.map(async (entry) => {
+    let next = 0;
+    while (next < entries.length) {
+      const batch = entries.slice(next, next + batchSize);
+      const results = await Promise.all(batch.map(async entry => {
+        if (!hasCredentials || retryScope(entry.settings) !== currentScope) {
+          unavailable++;
+          return entry;
+        }
         try {
-          // Convert data URL back to blob
           const blob = dataURItoBlob(entry.dataUrl);
-          
-          // Get the actual credentials from current settings
-          const currentSettings = {...entry.settings};
-          
-          if (currentSettings.useS3) {
-            currentSettings.s3.accessKeyId = settings.s3.accessKeyId;
-            currentSettings.s3.secretAccessKey = settings.s3.secretAccessKey;
-          } else {
-            currentSettings.r2.accessKeyId = settings.r2.accessKeyId;
-            currentSettings.r2.secretAccessKey = settings.r2.secretAccessKey;
-            currentSettings.r2.apiToken = settings.r2.apiToken;
-          }
-          
-          // Attempt upload
-          if (currentSettings.useS3) {
-            await uploadToS3(blob, entry.filename, entry.imageInfo, entry.sourceInfo, currentSettings, entry.domain);
-          } else {
-            await uploadToR2(blob, entry.filename, entry.imageInfo, entry.sourceInfo, currentSettings, entry.domain);
-          }
-          
-          // Increment success count
-          successCount++;
-        } catch (error) {
-          // Increment failure count
-          failureCount++;
-          
-          // Update retry count and save for next attempt if under max retries
-          entry.retryCount = (entry.retryCount || 0) + 1;
-          entry.lastError = error.message;
-          entry.lastAttempt = Date.now();
-          
-          if (entry.retryCount < CONFIG.retry.maxRetries) {
-            stillFailed.push(entry);
+          const settings = {...current, addMetadata: current.addMetadata && entry.settings.addMetadata};
+          await uploadCloudObject(blob, entry.filename, entry.imageInfo, entry.sourceInfo, settings, entry.domain);
+          succeeded++;
+        } catch {
+          failed++;
+          const retryCount = entry.retryCount + 1;
+          if (retryCount < (current.retry?.maxRetries ?? CLOUD_RETRY_DEFAULTS.maxRetries)) {
+            return {...entry, retryCount};
           }
         }
+        return null;
       }));
+      stillFailed.push(...results.filter(Boolean));
+      next += batch.length;
+      if (waitingNormalUploads > 0) break;
     }
-    
-    // Update the failed uploads list
-    await new Promise((resolve) => {
-      chrome.storage.local.set({failedUploads: stillFailed}, resolve);
-    });
-    
-    // Show completion notification
-    chrome.notifications.create({
-      type: 'basic',
-      iconUrl: 'icons/48.png',
-      title: 'Retry Uploads Complete',
-      message: `Results: ${successCount} succeeded, ${failureCount} failed. ${stillFailed.length} will be retried later.`,
-      priority: 2
-    });
-    
-  } catch (error) {
-    console.error('Error retrying uploads:', error);
-    
-    // Show error notification
-    chrome.notifications.create({
-      type: 'basic',
-      iconUrl: 'icons/48.png',
-      title: 'Retry Error',
-      message: `Error retrying uploads: ${error.message}`,
-      priority: 2
-    });
-  }
+    const deferred = entries.slice(next);
+    stillFailed.push(...deferred);
+    await writeRetryQueue(stillFailed);
+    retryNotice('Retry Uploads Complete',
+      `${succeeded} succeeded, ${failed} failed, ${unavailable} need matching cloud settings. ${stillFailed.length} still queued.` +
+      (deferred.length ? ` ${deferred.length} deferred to let pending saves proceed.` : ''));
+  }).catch(() => {
+    retryNotice('Retry Error', 'Could not load settings or update the failed upload queue.');
+  }).finally(() => {
+    activeRetry = undefined;
+  });
+  return activeRetry;
 }
 
 // Utility function to convert data URI to Blob
@@ -2429,16 +2139,6 @@ function dataURItoBlob(dataURI) {
   }
 
   return new Blob([ia], { type: mimeString });
-}
-
-// Helper function to convert Blob to data URL (useful in service worker context)
-async function blobToDataURL(blob) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(new Error('Failed to convert blob to data URL'));
-    reader.readAsDataURL(blob);
-  });
 }
 
 // Detect browser type

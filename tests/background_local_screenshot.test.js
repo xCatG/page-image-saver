@@ -18,7 +18,7 @@ function chromeEvent(listeners = []) {
   };
 }
 
-test('processScreenshot saves locally when cloud storage is invalid', async () => {
+test('processScreenshot waits past five seconds for a local download when cloud storage is invalid', async () => {
   const listeners = [];
   const downloads = [];
   const openedTabs = [];
@@ -26,15 +26,18 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
   const notices = [];
   const logs = [];
   const downloadChanges = [];
+  const timeouts = new Map();
+  const completeDownload = id =>
+    downloadChanges.slice().forEach(listener => listener({id, state: {current: 'complete'}}));
+  let autoCompleteDownloads = false;
   const settings = {
     useS3: true,
     s3: {
-      region: '', bucketName: '', folderPath: '', accessKeyId: '',
-      secretAccessKey: '', makePublic: false
+      region: '', bucketName: '', folderPath: '', makePublic: false
     },
     r2: {
       accountId: '', bucketName: '', folderPath: '', useApiToken: false,
-      accessKeyId: '', secretAccessKey: '', apiToken: '', makePublic: false
+      makePublic: false
     },
     local: {
       enabled: true,
@@ -50,7 +53,10 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
     useDomainFolders: true,
     progressUpdateInterval: 5
   };
-  settings.receiver = {enabled: true, url: 'http://127.0.0.1:8765', token: 'must-not-log-receiver-token'};
+  settings.receiver = {enabled: true, url: 'http://127.0.0.1:8765'};
+  const credentials = {s3: {accessKeyId: 'fixture-s3-key', secretAccessKey: 'fixture-s3-secret'},
+    r2: {accessKeyId: 'fixture-r2-key', secretAccessKey: 'fixture-r2-secret', apiToken: 'fixture-r2-token'},
+    receiver: {url: settings.receiver.url, token: 'must-not-log-receiver-token'}};
   const sandbox = {
     PageImageSaverHelpers: helpers,
     PageImageSaverTakeover: require('../takeover_runner.js'),
@@ -63,8 +69,12 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
     decodeURIComponent,
     navigator: { userAgent: 'Chrome' },
     console: { log(...items) { logs.push(items); }, warn() {}, error() {} },
-    setTimeout: () => 1,
-    clearTimeout() {},
+    setTimeout(fn, ms) {
+      const id = Symbol();
+      timeouts.set(id, {fn, ms});
+      return id;
+    },
+    clearTimeout(id) { timeouts.delete(id); },
     chrome: {
       runtime: {
         onMessage: chromeEvent(listeners),
@@ -72,12 +82,14 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
         onStartup: chromeEvent(),
         lastError: null
       },
-      webRequest: { onCompleted: chromeEvent() },
+      webRequest: {onCompleted: chromeEvent(), onBeforeRedirect: chromeEvent(), onErrorOccurred: chromeEvent()},
       alarms: {onAlarm: chromeEvent(), create() {}},
       storage: {
-        sync: { get: (_key, callback) => callback({ imageUploaderSettings: settings }) },
+        sync: {
+          get: (_key, callback) => callback({imageUploaderSettings: settings}),
+        },
         local: {
-          get: (_key, callback) => callback({ failedUploads: [] }),
+          get: (_key, callback) => callback({imageUploaderCredentials: {credentials}, failedUploads: []}),
           set: (_value, callback) => { if (callback) callback(); }
         },
         onChanged: chromeEvent()
@@ -107,8 +119,7 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
           downloads.push(request);
           const id = downloads.length;
           callback(id);
-          setImmediate(() => downloadChanges.slice().forEach(listener =>
-            listener({id, state: {current: 'complete'}})));
+          if (autoCompleteDownloads) setImmediate(() => completeDownload(id));
         }
       }
     }
@@ -118,7 +129,9 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
   const backgroundPath = path.join(__dirname, '..', 'background.js');
   const source = fs.readFileSync(backgroundPath, 'utf8')
     .replace("import './extension_helpers.js';", '')
-    .replace("import './takeover_runner.js';", '');
+    .replace("import './receiver_transport.js';", '')
+    .replace("import './takeover_runner.js';", '')
+    .replace("import {putCloudObject} from './cloud_upload.mjs';", '');
   vm.runInNewContext(source, sandbox, { filename: backgroundPath });
 
   const message = {
@@ -131,22 +144,24 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
     listener(message, { tab: { id: 1, windowId: 1 } }, response => responses.push(response));
   }
 
-  for (let i = 0; i < 5 && !responses.length; i++) {
-    await new Promise(resolve => setImmediate(resolve));
-  }
-
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(openedTabs.length, 0);
   assert.equal(downloads.length, 1);
   assert.equal(downloads[0].filename, 'Gold Evidence/shop.example.com/product.png');
+  for (const {fn, ms} of timeouts.values()) if (ms <= 5000) fn();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(responses, []);
+  completeDownload(1);
+  await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(JSON.parse(JSON.stringify(responses)), [
     { success: true, url: 'File saved' }
   ]);
   sandbox.downloadImage = async () => new Blob(['image'], {type: 'image/png'});
+  autoCompleteDownloads = true;
   const imageResult = await sandbox.processImage({url: 'https://shop.example.com/product.png'},
     {url: 'https://shop.example.com/products/one'});
   assert.equal(imageResult.success, true);
-  assert.ok(logs.some(items => items[0] === 'Processing image with current config:'));
-  assert.ok(!JSON.stringify(logs).includes(settings.receiver.token));
+  assert.doesNotMatch(JSON.stringify(logs), /must-not-log-receiver-token|fixture-s3-|fixture-r2-/);
 
   for (const listener of listeners) {
     listener({ action: 'captureFailureNotice', reason: 'automatic product gallery readiness timeout' },
@@ -156,21 +171,105 @@ test('processScreenshot saves locally when cloud storage is invalid', async () =
   assert.match(notices[0].message, /gallery readiness timeout/);
 });
 
-test('selected image reports incomplete evidence when its JSON sidecar download fails', async () => {
+test('screenshot strips verify the active sender tab and discard a strip captured during a switch', async () => {
+  const activations = [];
+  const updates = [];
+  const url = 'https://shop.example.test/page';
+  const sender = {tab: {id: 1, windowId: 10}, frameId: 0, url};
+  let active = {id: 1, url};
+  let captures = 0;
+  let duringCapture = () => {};
+  const chrome = {
+    runtime: {lastError: null},
+    tabs: {
+      onActivated: chromeEvent(activations),
+      onUpdated: chromeEvent(updates),
+      query(options, callback) {
+        assert.equal(options.windowId, 10);
+        assert.equal(options.active, true);
+        callback([active]);
+      },
+      captureVisibleTab(windowId, _options, callback) {
+        assert.equal(windowId, 10);
+        captures++;
+        duringCapture();
+        callback('data:image/png;base64,YQ==');
+      }
+    }
+  };
+  const source = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8');
+  const sandbox = {chrome, PageImageSaverHelpers: helpers};
+  vm.createContext(sandbox);
+  for (const [from, to] of [
+    ['function chromeCallback', 'async function takeoverTabComplete'],
+    ['function takeoverSameUrl', 'async function takeoverOwnedTab'],
+    ['async function captureSenderVisibleTab', '// Handle image save requests']
+  ]) vm.runInContext(source.slice(source.indexOf(from), source.indexOf(to)), sandbox);
+  const capture = () => sandbox.captureSenderVisibleTab(sender);
+
+  assert.equal((await capture()).dataUrl, 'data:image/png;base64,YQ==');
+  active = {id: 2, url};
+  await assert.rejects(capture, /active tab or page changed/);
+  assert.equal(captures, 1);
+
+  active = {id: 1, url};
+  duringCapture = () => {
+    activations.forEach(listener => listener({tabId: 2, windowId: 10}));
+    activations.forEach(listener => listener({tabId: 1, windowId: 10}));
+  };
+  await assert.rejects(capture, /active tab or page changed/);
+  duringCapture = () => updates.forEach(listener => listener(1, {status: 'loading'}));
+  await assert.rejects(capture, /active tab or page changed/);
+  assert.equal(captures, 3);
+  assert.deepEqual(activations, []);
+  assert.deepEqual(updates, []);
+});
+
+test('screenshot UI requires a definitive success and displays runtime message errors', () => {
+  const notices = [];
+  let reply;
+  const runtime = {lastError: null, sendMessage(_message, callback) { callback(reply); }};
+  const source = fs.readFileSync(path.join(__dirname, '..', 'screenshot.js'), 'utf8');
+  const sandbox = {window: {location: {href: 'https://shop.example.test/page'}},
+    document: {title: 'Page'}, chrome: {runtime}};
+  vm.runInNewContext(source, sandbox);
+  const screenshot = sandbox.window.PageScreenshot;
+  screenshot.showSavingNotification = () => {};
+  screenshot.showCompletionNotification = (...args) => notices.push(args);
+
+  reply = {success: true, provisional: true};
+  screenshot.processScreenshot('data:image/png;base64,YQ==');
+  assert.equal(notices[0][0], false);
+  assert.match(notices[0][2], /completion was not confirmed/);
+  reply = {success: true, url: 'File saved'};
+  screenshot.processScreenshot('data:image/png;base64,YQ==');
+  assert.deepEqual(notices[1], [true, 'File saved']);
+  reply = undefined;
+  runtime.lastError = {message: 'The message port closed'};
+  screenshot.processScreenshot('data:image/png;base64,YQ==');
+  assert.deepEqual(notices[2], [false, null, 'The message port closed']);
+});
+
+test('selected image reports incomplete evidence when its JSON sidecar and cloud upload fail', async () => {
   const downloads = [];
   const listeners = [];
   const completionMessages = [];
   const downloadChanges = [];
   const settings = {
     useS3: true,
-    s3: { region: '', bucketName: '', folderPath: '', accessKeyId: '', secretAccessKey: '', makePublic: false },
-    r2: { accountId: '', bucketName: '', folderPath: '', useApiToken: false, accessKeyId: '', secretAccessKey: '', apiToken: '', makePublic: false },
+    s3: { region: '', bucketName: 'sample-bucket', folderPath: '', makePublic: false },
+    r2: { accountId: '', bucketName: '', folderPath: '', useApiToken: false, makePublic: false },
     local: { enabled: true, subfolderPerDomain: true, saveJson: true, baseFolder: 'Gold Evidence' },
-    retry: { enabled: true, maxRetries: 3, showNotification: true },
+    retry: { enabled: false, maxRetries: 3, showNotification: true },
     preserveFilenames: true, addMetadata: true, maxConcurrentUploads: 3,
     minFileSize: 0, useDomainFolders: true, progressUpdateInterval: 5
   };
+  let cloudAttempts = 0;
   const sandbox = {
+    putCloudObject: async () => {
+      cloudAttempts++;
+      throw new Error('S3 upload failed (HTTP 500)');
+    },
     PageImageSaverHelpers: helpers, PageImageSaverTakeover: require('../takeover_runner.js'),
     Blob, URL, Uint8Array, ArrayBuffer, atob, btoa, decodeURIComponent,
     navigator: { userAgent: 'Chrome' },
@@ -181,11 +280,13 @@ test('selected image reports incomplete evidence when its JSON sidecar download 
     chrome: {
       runtime: { onMessage: chromeEvent(listeners), onInstalled: chromeEvent(),
         onStartup: chromeEvent(), lastError: null },
-      webRequest: { onCompleted: chromeEvent() },
+      webRequest: {onCompleted: chromeEvent(), onBeforeRedirect: chromeEvent(), onErrorOccurred: chromeEvent()},
       alarms: {onAlarm: chromeEvent(), create() {}},
       storage: {
-        sync: { get: (_key, callback) => callback({ imageUploaderSettings: settings }) },
-        local: { get: (_key, callback) => callback({ failedUploads: [] }), set: (_value, callback) => { if (callback) callback(); } },
+        sync: {
+          get: (_key, callback) => callback({imageUploaderSettings: settings}),
+        },
+        local: { get: (_key, callback) => callback({ failedUploads: [], imageUploaderCredentials: {credentials: {s3: {accessKeyId: 'fixture-key', secretAccessKey: 'fixture-secret'}}} }), set: (_value, callback) => { if (callback) callback(); } },
         onChanged: chromeEvent()
       },
       contextMenus: { removeAll: callback => callback(), create() {}, onClicked: chromeEvent() },
@@ -226,12 +327,14 @@ test('selected image reports incomplete evidence when its JSON sidecar download 
   const backgroundPath = path.join(__dirname, '..', 'background.js');
   const source = fs.readFileSync(backgroundPath, 'utf8')
     .replace("import './extension_helpers.js';", '')
-    .replace("import './takeover_runner.js';", '');
+    .replace("import './receiver_transport.js';", '')
+    .replace("import './takeover_runner.js';", '')
+    .replace("import {putCloudObject} from './cloud_upload.mjs';", '');
   const context = vm.createContext(sandbox);
   vm.runInContext(source, context, { filename: backgroundPath });
 
   const result = await vm.runInContext(
-    "processImage({ url: 'https://shop.example.com/one.jpg' }, { url: 'https://shop.example.com/products/one', title: 'One' })",
+    "getCurrentSettings().then(() => processImage({ url: 'https://shop.example.com/one.jpg' }, { url: 'https://shop.example.com/products/one', title: 'One' }))",
     context
   );
 
@@ -244,6 +347,7 @@ test('selected image reports incomplete evidence when its JSON sidecar download 
   assert.match(result.error, /JSON sidecar.*disk write failed/i);
   assert.match(result.error, /image.*saved/i);
   assert.equal(result.results[0].fullPath, 'Gold Evidence/shop.example.com/one.jpg');
+  assert.equal(cloudAttempts, 1);
 
   const request = {
     action: 'saveImages',
@@ -265,4 +369,5 @@ test('selected image reports incomplete evidence when its JSON sidecar download 
     'Gold Evidence/shop.example.com/one.jpg');
   assert.match(completionMessages[0].error, /JSON sidecar/i);
   assert.doesNotMatch(completionMessages[0].error, /retry to complete evidence/i);
+  assert.equal(cloudAttempts, 2);
 });

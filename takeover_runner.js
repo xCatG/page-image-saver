@@ -335,6 +335,11 @@
     async function tickUnlocked() {
       const run = await read();
       if (!run || run.status !== 'running') return run;
+      try {
+        io.checkReceiver?.(run.mode);
+      } catch (error) {
+        return interrupt(run, 'paused', String(error?.message || error));
+      }
       const completed = run.products.filter(row => ['captured', 'skipped'].includes(row.status) &&
         row.captureStatus !== 'gone');
       const unverified = completed.filter(row => row.verifiedIdentity !== identityStamp(row.identity));

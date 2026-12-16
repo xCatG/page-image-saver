@@ -10,6 +10,43 @@ const background = readSource('background.js');
 const url = 'https://cdn.example.test/image.jpeg?width=1240';
 const preloadSelector = 'link[rel~="preload" i][as="image" i]';
 
+test('background image completions suppress sidebar preview URLs across redirects', () => {
+  const events = {};
+  const event = name => ({addListener(listener) { events[name] = listener; }});
+  const discovered = [];
+  const scope = {
+    thumbnailRequestUrls: new Set([url]),
+    handleDynamicImage(imageUrl) { discovered.push(imageUrl); },
+    chrome: {
+      runtime: {onMessage: event('message')},
+      tabs: {sendMessage(_tab, data, callback) { events.message(data, {}, callback); }},
+      webRequest: {onBeforeRedirect: event('redirect'), onCompleted: event('complete'),
+        onErrorOccurred: event('error')}
+    }
+  };
+  vm.createContext(scope);
+  const listenerStart = content.indexOf('\nchrome.runtime.onMessage.addListener(');
+  vm.runInContext(content.slice(listenerStart, content.indexOf('// Log that the content script has loaded')), scope);
+  vm.runInContext(content.slice(content.indexOf('function imageRequestUrl('),
+    content.indexOf('// Extract a clean filename')), scope);
+  vm.runInContext(background.slice(background.indexOf('function isTrackingPixel('),
+    background.indexOf('const settingsHelpers =')), scope);
+
+  const request = {tabId: 4, type: 'image', url};
+  events.complete({...request, requestId: 'direct'});
+  const redirectedUrl = 'https://cdn.example.test/redirected.jpeg';
+  events.redirect({...request, requestId: 'redirect', redirectUrl: redirectedUrl});
+  events.complete({...request, requestId: 'redirect', url: redirectedUrl});
+  assert.deepEqual(discovered, []);
+
+  const variant = 'https://cdn.example.test/image.jpeg?width=640';
+  events.complete({...request, requestId: 'page', url: variant});
+  events.redirect({...request, requestId: 'error', redirectUrl: redirectedUrl});
+  events.error({requestId: 'error'});
+  assert.deepEqual(discovered, [variant]);
+  assert.equal(vm.runInContext('redirectedImageRequests.size', scope), 0);
+});
+
 function loadDiscovery({preloaded = true, images = [], listed = false,
   srcset = '', deferLoad = false, rejectFirst = false, failPageProbe = false, failOrdinaryProbe = false,
   disconnected = false, pageStatus, redirected = false, preloads, timings = []} = {}) {
@@ -105,7 +142,7 @@ function loadDiscovery({preloaded = true, images = [], listed = false,
         return timings.filter(entry => entry.name === name);
       }
     },
-    currentFilteredImages: listed ? [{url}] : [],
+    allImagesCache: [], currentFilteredImages: listed ? [{url}] : [],
     domainSettings: {minWidth: 50, minHeight: 50}, scheduleUpdateImageList() {},
     filenameFromUrl: () => 'image.jpeg',
     Image: class {

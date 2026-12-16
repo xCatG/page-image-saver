@@ -47,6 +47,7 @@ function runSaveQueue(statusByName, selectedNames, {sourceUrl = 'https://shop.ex
     const scope = {
       URL, Blob, PageImageSaverHelpers, clearTimeout() {}, setTimeout: () => 0, debugLog() {},
       console: {...quiet, error: (...args) => logs.push(args)},
+      requireSettingsReady: async () => {},
       CONFIG: {maxConcurrentUploads: 2, minFileSize: 5, local: {enabled: true, saveJson: true}},
       isConfigValid: () => false,
       getFilename: url => new URL(url).pathname.slice(1),

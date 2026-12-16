@@ -20,6 +20,59 @@ CHROMIUM = os.environ.get("PIS_CHROMIUM") or shutil.which("chromium") or (
     str(FULL_CHROMIUM[-1]) if FULL_CHROMIUM else None)
 LISE_HTML = (ROOT / "tests/fixtures/lisecharmel-product.html").read_text()
 EMPREINTE_URL = "https://www.empreinte.eu/in/fr/soutiens-gorge/old-product.html"
+MISSING_CONFIG = "www.lisecharmel.com.json"
+RUNTIME_FILES = (
+    "manifest.json", "background.js", "extension_helpers.js", "receiver_transport.js",
+    "takeover_runner.js", "content_script.js", "screenshot.js", "lisecharmel_gallery.js",
+    "settings.html", "settings.js", "icons/16.png", "icons/48.png", "icons/128.png",
+)
+
+
+def stage_missing_config_extension(source, destination):
+    files = [Path(name) for name in RUNTIME_FILES]
+    if os.path.lexists(source / "cloud_upload.mjs"):
+        files.extend(map(Path, ("cloud_upload.mjs", "vendor/aws4fetch.esm.mjs")))
+    configs = source / "site_config"
+    if configs.is_symlink():
+        raise ValueError("site_config must be a directory in the checkout")
+    files.extend(path.relative_to(source) for path in configs.glob("*.json")
+                 if path.name != MISSING_CONFIG and not path.is_symlink() and path.is_file())
+
+    for relative in files:
+        path = source / relative
+        if any((source / part).is_symlink() for part in (relative, *relative.parents)):
+            raise ValueError(f"Extension runtime file must not use a symlink: {relative}")
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target)
+
+
+class MissingConfigExtensionFilesTest(unittest.TestCase):
+    def test_stages_only_runtime_files_without_following_symlinks(self):
+        with tempfile.TemporaryDirectory(prefix="pis-runtime-files-") as directory:
+            root = Path(directory)
+            source = root / "source"
+            destination = root / "extension"
+            staged = {*RUNTIME_FILES, "cloud_upload.mjs", "vendor/aws4fetch.esm.mjs",
+                      "site_config/lisecharmel.com.json"}
+            excluded = {"local.pem", "node_modules/stale.js", "keyz/local.pem",
+                        "vendor/extra.js", f"site_config/{MISSING_CONFIG}"}
+            for name in staged | excluded:
+                path = source / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name)
+            (source / "site_config/linked.json").symlink_to(source / "local.pem")
+
+            stage_missing_config_extension(source, destination)
+
+            self.assertEqual({path.relative_to(destination).as_posix()
+                              for path in destination.rglob("*") if path.is_file()}, staged)
+            self.assertFalse(any(path.is_symlink() for path in destination.rglob("*")))
+
+            (source / "icons").rename(source / "icons-original")
+            (source / "icons").symlink_to(source / "icons-original", target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                stage_missing_config_extension(source, root / "linked-extension")
 
 
 class CatalogPreviewExtensionBrowserTest(unittest.TestCase):
@@ -99,9 +152,11 @@ class CatalogPreviewExtensionBrowserTest(unittest.TestCase):
         self.assertEqual(result['before']['documentId'], result['after']['documentId'])
         self.assertEqual(result['count'], 1)
 
-    def open_panel(self, url):
-        self.page.goto(url, wait_until="domcontentloaded")
-        self.worker.evaluate("""async url => {
+    def open_panel(self, url, *, page=None, worker=None):
+        page = self.page if page is None else page
+        worker = self.worker if worker is None else worker
+        page.goto(url, wait_until="domcontentloaded")
+        worker.evaluate("""async url => {
           const [tab] = await chrome.tabs.query({url});
           for (let attempt = 0; attempt < 30; attempt++) {
             try { return await chrome.tabs.sendMessage(tab.id, {action: 'findImages'}); }
@@ -111,9 +166,9 @@ class CatalogPreviewExtensionBrowserTest(unittest.TestCase):
             }
           }
         }""", url)
-        self.page.locator("#catalog-capture-section").wait_for(timeout=5000)
-        if not self.page.locator("#catalog-capture-section").evaluate('node => node.open'):
-            self.page.locator("#catalog-capture-section summary").click()
+        page.locator("#catalog-capture-section").wait_for(timeout=5000)
+        if not page.locator("#catalog-capture-section").evaluate('node => node.open'):
+            page.locator("#catalog-capture-section summary").click()
 
     def test_vs_saved_product_uses_packaged_config_and_rendered_facts(self):
         html = (ROOT / 'tests/fixtures/victoriassecret-pink-blue.html').read_text()
@@ -194,21 +249,35 @@ class CatalogPreviewExtensionBrowserTest(unittest.TestCase):
             self.worker.evaluate('() => { PageImageSaverHelpers.saveCaptureDownload = originalStatusDownload; }')
 
     def test_real_missing_config_rejection_falls_back_and_replaces_foreign_preview(self):
-        self.worker.evaluate("""url => chrome.storage.local.set({catalogTakeoverRun: {
+        # Omit the exact-host config in this copy to exercise real resource rejection.
+        temporary = tempfile.TemporaryDirectory(prefix="pis-missing-config-")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        extension = root / "extension"
+        stage_missing_config_extension(ROOT, extension)
+        context = self.playwright.chromium.launch_persistent_context(
+            str(root / "profile"), headless=True, executable_path=CHROMIUM,
+            args=[f"--disable-extensions-except={extension}", f"--load-extension={extension}"])
+        self.addCleanup(context.close)
+        worker = context.service_workers[0] if context.service_workers else context.wait_for_event(
+            "serviceworker", timeout=10000)
+        page = context.new_page()
+        page.route("**/*", self.route_fixture)
+        worker.evaluate("""url => chrome.storage.local.set({catalogTakeoverRun: {
           version: 1, generation: 1, status: 'preview', domain: 'www.empreinte.eu',
           previews: [{kind: 'listing', url, products: 4}], products: [],
           preview: {endCheckConfigured: false}, listings: {visited: []}
         }})""", EMPREINTE_URL)
-        self.open_panel("https://www.lisecharmel.com/product-test")
-        progress = self.page.locator("#takeover-progress")
-        self.page.wait_for_function("document.querySelector('#takeover-progress').textContent.includes('www.empreinte.eu')")
+        self.open_panel("https://www.lisecharmel.com/product-test", page=page, worker=worker)
+        progress = page.locator("#takeover-progress")
+        page.wait_for_function("document.querySelector('#takeover-progress').textContent.includes('www.empreinte.eu')")
         self.assertNotIn(EMPREINTE_URL, progress.inner_text())
         self.assertNotIn("4 product links", progress.inner_text())
-        self.page.locator("#takeover-preview-btn").click()
-        self.page.wait_for_function("document.querySelector('#takeover-progress').textContent.includes('3 gallery images')")
+        page.locator("#takeover-preview-btn").click()
+        page.wait_for_function("document.querySelector('#takeover-progress').textContent.includes('3 gallery images')")
         self.assertIn("www.lisecharmel.com/product-test", progress.inner_text())
         self.assertNotIn(EMPREINTE_URL, progress.inner_text())
-        self.assertEqual(self.worker.evaluate("chrome.storage.local.get('catalogTakeoverRun').then(x => x.catalogTakeoverRun.domain)"),
+        self.assertEqual(worker.evaluate("chrome.storage.local.get('catalogTakeoverRun').then(x => x.catalogTakeoverRun.domain)"),
                          "www.lisecharmel.com")
 
     def test_shopify_feed_real_panel_bridge_and_duplicate_guard(self):
@@ -413,12 +482,12 @@ class CatalogPreviewExtensionBrowserTest(unittest.TestCase):
           const {catalogTakeoverRun:run} = await chrome.storage.local.get('catalogTakeoverRun');
           run.config.takeover = {intervalMs:0};
           await chrome.storage.local.set({catalogTakeoverRun:run,catalogTakeoverTabId:tab.id});
-          globalThis.goneFixtureOriginal = PageImageSaverHelpers.captureWithReceiver;
+          globalThis.goneFixtureOriginal = PageImageSaverReceiverTransport.captureWithReceiver;
           globalThis.goneFixtureSettings = await chrome.storage.sync.get('imageUploaderSettings');
           await chrome.storage.sync.set({imageUploaderSettings:{receiver:{enabled:true,
             url:'http://127.0.0.1:8765',token:'offline-test-only'}}});
           globalThis.goneFixtureCaptures = [];
-          PageImageSaverHelpers.captureWithReceiver = async (payload, _settings, io) => {
+          PageImageSaverReceiverTransport.captureWithReceiver = async (payload, _settings, io) => {
             const identity = payload.identity;
             if (io.verifyOnly) return {storage:'receiver',status:
               goneFixtureCaptures.includes(identity.product_url)?'already':'missing'};
@@ -449,7 +518,7 @@ class CatalogPreviewExtensionBrowserTest(unittest.TestCase):
         finally:
             self.context.set_offline(False)
             self.worker.evaluate('''async () => {
-              PageImageSaverHelpers.captureWithReceiver = goneFixtureOriginal;
+              PageImageSaverReceiverTransport.captureWithReceiver = goneFixtureOriginal;
               await chrome.storage.sync.remove('imageUploaderSettings');
               await chrome.storage.sync.set(goneFixtureSettings);
             }''')

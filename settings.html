@@ -168,7 +168,7 @@
   <h1>Page Image Saver - Settings</h1>
   
   <div class="info">
-    Configure your storage settings to enable saving images and screenshots. Your credentials will be stored locally and are only used to upload images to your own storage.
+    Configure storage for images and screenshots. Enter storage credentials and the receiver token on each device you use.
   </div>
 
   <div id="status-message"></div>
@@ -209,13 +209,13 @@
       
       <div class="input-group">
         <label for="s3-access-key">Access Key ID:</label>
-        <input type="text" id="s3-access-key" name="s3AccessKey" placeholder="Your AWS access key ID">
+        <input type="password" id="s3-access-key" autocomplete="off" name="s3AccessKey" placeholder="Your AWS access key ID">
         <div class="help-text">Your AWS IAM user access key with S3 permissions</div>
       </div>
       
       <div class="input-group">
         <label for="s3-secret-key">Secret Access Key:</label>
-        <input type="password" id="s3-secret-key" name="s3SecretKey" placeholder="Your AWS secret access key">
+        <input type="password" id="s3-secret-key" autocomplete="off" name="s3SecretKey" placeholder="Your AWS secret access key">
         <div class="help-text">Your AWS IAM user secret key with S3 permissions</div>
       </div>
       
@@ -271,13 +271,13 @@
       <div id="r2-api-keys-fields">
         <div class="input-group">
           <label for="r2-access-key">Access Key ID:</label>
-          <input type="text" id="r2-access-key" name="r2AccessKey" placeholder="Your R2 access key ID">
+          <input type="password" id="r2-access-key" autocomplete="off" name="r2AccessKey" placeholder="Your R2 access key ID">
           <div class="help-text">Your R2 API access key</div>
         </div>
         
         <div class="input-group">
           <label for="r2-secret-key">Secret Access Key:</label>
-          <input type="password" id="r2-secret-key" name="r2SecretKey" placeholder="Your R2 secret access key">
+          <input type="password" id="r2-secret-key" autocomplete="off" name="r2SecretKey" placeholder="Your R2 secret access key">
           <div class="help-text">Your R2 API secret key</div>
         </div>
       </div>
@@ -286,7 +286,7 @@
       <div id="r2-token-field" class="hidden">
         <div class="input-group">
           <label for="r2-api-token">Cloudflare API Token:</label>
-          <input type="password" id="r2-api-token" name="r2ApiToken" placeholder="Your Cloudflare API token">
+          <input type="password" id="r2-api-token" autocomplete="off" name="r2ApiToken" placeholder="Your Cloudflare API token">
           <div class="help-text">API token with R2 bucket access (created in Cloudflare dashboard)</div>
         </div>
       </div>
@@ -384,7 +384,7 @@
     <div class="form-section">
       <h2>Local Download Settings</h2>
       <div class="input-group">
-        <button type="button" id="gold-capture-preset" class="primary-button">Use lingerie_trends Gold Capture</button>
+        <button type="button" id="gold-capture-preset" disabled class="primary-button">Use lingerie_trends Gold Capture</button>
         <div class="help-text">Saves images and JSON sidecars locally by source domain. Clears cloud destinations and credentials, and disables public uploads.</div>
       </div>
       <div class="checkbox-group">
@@ -438,7 +438,7 @@
       
       <div class="input-group">
         <label for="min-file-size">Minimum File Size (KB):</label>
-        <input type="number" id="min-file-size" name="minFileSize" value="5" min="0" max="1000">
+        <input type="number" id="min-file-size" step="any" name="minFileSize" value="5" min="0" max="1000">
         <div class="help-text">Skip files smaller than this size (helps avoid small icons/spacers)</div>
       </div>
       
@@ -456,8 +456,8 @@
     </div>
     
     <div class="buttons">
-      <button type="button" id="test-connection" class="primary-button">Test Connection</button>
-      <button type="submit" class="primary-button">Save Settings</button>
+      <button type="button" id="test-connection" disabled class="primary-button">Test Connection</button>
+      <button id="save-settings" type="submit" class="primary-button" disabled>Save Settings</button>
     </div>
   </form>
 

@@ -444,6 +444,166 @@
     return completion;
   }
 
+  const SETTINGS_KEY = 'imageUploaderSettings';
+  const CREDENTIALS_KEY = 'imageUploaderCredentials';
+  const CREDENTIAL_COMMIT = 'credentialCommit';
+  const DEFAULT_SETTINGS = {
+    useS3: true,
+    s3: {region: '', bucketName: '', folderPath: 'web-images/', makePublic: false},
+    r2: {accountId: '', bucketName: '', folderPath: 'web-images/', useApiToken: false, makePublic: false},
+    local: {enabled: false, subfolderPerDomain: false, saveJson: false, baseFolder: 'PageImageSaver'},
+    receiver: {enabled: false, url: ''},
+    retry: {enabled: true, maxRetries: 3, showNotification: true},
+    preserveFilenames: true, addMetadata: true, useDomainFolders: true,
+    maxConcurrentUploads: 3, minFileSize: 5 * 1024, progressUpdateInterval: 5
+  };
+  const CREDENTIAL_FIELDS = {
+    s3: ['accessKeyId', 'secretAccessKey'],
+    r2: ['accessKeyId', 'secretAccessKey', 'apiToken'],
+    receiver: ['token']
+  };
+
+  function normalizePreferences(input, defaults = DEFAULT_SETTINGS) {
+    return Object.fromEntries(Object.entries(defaults).map(([key, fallback]) => {
+      const value = input?.[key];
+      if (typeof fallback === 'object') return [key, normalizePreferences(value, fallback)];
+      const valid = typeof value === typeof fallback &&
+        (typeof fallback !== 'number' || (Number.isSafeInteger(value) &&
+          value >= (['minFileSize', 'maxRetries'].includes(key) ? 0 : 1)));
+      return [key, valid ? value : fallback];
+    }));
+  }
+
+  function splitSettings(input) {
+    const preferences = normalizePreferences(input);
+    const receiverUrl = preferences.receiver.url.trim();
+    // Keep invalid addresses (which may embed credentials) on this device.
+    preferences.receiver.url = validateReceiverSettings({enabled: true, url: receiverUrl}).url
+      ? '' : receiverUrl;
+    const credentials = {};
+    for (const [group, fields] of Object.entries(CREDENTIAL_FIELDS)) {
+      if (!fields.some(field => Object.hasOwn(input?.[group] || {}, field)) &&
+          !(group === 'receiver' && receiverUrl !== preferences.receiver.url)) continue;
+      credentials[group] = Object.fromEntries(fields.map(field => [
+        field, typeof input?.[group]?.[field] === 'string' ? input[group][field] : ''
+      ]));
+      if (group === 'receiver') credentials.receiver.url = receiverUrl;
+    }
+    return {preferences, credentials};
+  }
+
+  function combineSettings(preferences, credentials = {}) {
+    const settings = normalizePreferences(preferences);
+    for (const [group, fields] of Object.entries(CREDENTIAL_FIELDS)) {
+      let stored = credentials[group];
+      if (group === 'receiver' && stored) {
+        const boundUrl = splitSettings({receiver: {url: stored.url}}).preferences.receiver.url;
+        if (boundUrl === settings.receiver.url) settings.receiver.url = stored.url;
+        else stored = undefined;
+      }
+      for (const field of fields) {
+        settings[group][field] = typeof stored?.[field] === 'string' ? stored[field] : '';
+      }
+    }
+    return settings;
+  }
+
+  function settingsStorage(chromeApi, area, method, value) {
+    return new Promise((resolve, reject) => {
+      try {
+        chromeApi.storage[area][method](value, result => {
+          if (chromeApi.runtime.lastError) reject(new Error(`Settings storage unavailable (${area} ${method}).`));
+          else resolve(result);
+        });
+      } catch (_) {
+        reject(new Error(`Settings storage unavailable (${area} ${method}).`));
+      }
+    });
+  }
+
+  function createSettingsStore(chromeApi) {
+    let tail = Promise.resolve();
+    const serialize = operation => {
+      const result = tail.then(operation);
+      tail = result.catch(() => {});
+      return result;
+    };
+    const sync = (method, value) => settingsStorage(chromeApi, 'sync', method, value);
+    const local = (method, value) => settingsStorage(chromeApi, 'local', method, value);
+    const getSync = async () => (await sync('get', SETTINGS_KEY))[SETTINGS_KEY];
+    const setSync = (preferences, commit) => sync('set', {
+      [SETTINGS_KEY]: {...preferences, ...(commit ? {[CREDENTIAL_COMMIT]: commit} : {})}
+    });
+    const setLocal = record => local('set', {[CREDENTIALS_KEY]: record});
+    const same = (first, second) => JSON.stringify(first) === JSON.stringify(second);
+
+    async function finalize(credentials) {
+      try {
+        await setLocal({credentials});
+      } catch (_) {
+        // The committed credentials are still available in the staged record.
+      }
+    }
+
+    async function read() {
+      const [raw, localResult] = await Promise.all([getSync(), local('get', CREDENTIALS_KEY)]);
+      const {preferences, credentials: legacy} = splitSettings(raw);
+      const record = localResult[CREDENTIALS_KEY] || {};
+      let commit = raw?.[CREDENTIAL_COMMIT];
+      const committed = typeof commit === 'string' && record.pending?.id === commit;
+      let credentials = (committed ? record.pending.credentials : record.credentials) || {};
+
+      if (Object.keys(legacy).length) {
+        // Only committed local groups take precedence. If Sync changed during
+        // staging, the next read ignores the uncommitted snapshot.
+        const merged = {...legacy, ...credentials};
+        const changed = !same(merged, credentials);
+        if (changed) {
+          commit = crypto.randomUUID();
+          await setLocal({credentials, pending: {id: commit, credentials: merged}});
+        }
+        if (!same(raw, await getSync())) return read();
+        await setSync(preferences, commit);
+        credentials = merged;
+        if (changed || committed) await finalize(credentials);
+      } else if (committed) {
+        await finalize(credentials);
+      }
+      return {preferences, credentials, commit};
+    }
+
+    return {
+      read: () => serialize(async () => {
+        const state = await read();
+        return combineSettings(state.preferences, state.credentials);
+      }),
+      update: transform => serialize(async () => {
+        const previous = await read();
+        const current = combineSettings(previous.preferences, previous.credentials);
+        const updated = transform(current);
+        const {preferences, credentials: submitted} = splitSettings(updated);
+        const credentials = {...previous.credentials};
+        for (const [group, values] of Object.entries(submitted)) {
+          if (!same(current[group], updated[group])) credentials[group] = values;
+        }
+        const credentialsChanged = !same(previous.credentials, credentials);
+        if (same(previous.preferences, preferences)) {
+          if (credentialsChanged) await setLocal({credentials});
+        } else if (!credentialsChanged) {
+          await setSync(preferences, previous.commit);
+        } else {
+          // Stage credentials first. A failed sync write leaves the prior
+          // credential set active, even after a service-worker restart.
+          const id = crypto.randomUUID();
+          await setLocal({credentials: previous.credentials, pending: {id, credentials}});
+          await setSync(preferences, id);
+          await finalize(credentials);
+        }
+        return combineSettings(preferences, credentials);
+      })
+    };
+  }
+
   function validateReceiverSettings(settings) {
     if (settings?.enabled !== true) return {};
     const errors = {};
@@ -465,174 +625,6 @@
       errors.token = 'Enter a receiver token containing only printable ASCII characters, without spaces.';
     }
     return errors;
-  }
-
-  async function testReceiverConnection(settings, io = {}) {
-    const errors = validateReceiverSettings({...settings, enabled: true});
-    if (Object.keys(errors).length) return {success: false, code: 'invalid', message: Object.values(errors).join(' ')};
-    const target = new URL(settings.url).origin + '/v1/already';
-    const originHelp = `Receiver --extension-origin must match this extension: ${io.origin}.`;
-    const controller = new AbortController();
-    let timer;
-    try {
-      return await Promise.race([
-        (async () => {
-          const response = await (io.fetch || globalThis.fetch)(target, {
-            method: 'POST', headers: {'Content-Type': 'application/json', 'X-Capture-Token': settings.token},
-            // Deliberately invalid identity: authenticates but cannot match or publish a capture.
-            body: JSON.stringify({identity: {}}), credentials: 'omit',
-            referrerPolicy: 'no-referrer', redirect: 'error', signal: controller.signal
-          });
-          if (response.status === 401) return {success: false, code: 'token_rejected', message: 'Receiver token rejected. Check the token in this form.'};
-          if (response.status === 403) return {success: false, code: 'origin_rejected', message: `Receiver origin rejected. ${originHelp}`};
-          const body = await response.json().catch(() => null);
-          if (response.status === 400 && body?.error === 'invalid identity' && body.complete === false) {
-            return {success: true, code: 'accepted', message: 'Receiver reachable and token accepted. No capture was written.'};
-          }
-          return {success: false, code: 'unexpected', message: `Unexpected receiver response (HTTP ${response.status}) at ${target}. Check the receiver address and service.`};
-        })(),
-        new Promise(resolve => {
-          timer = setTimeout(() => {
-            resolve({success: false, code: 'timeout', message: `Receiver timed out at ${target}. Check the address and service.`});
-            controller.abort();
-          }, io.timeoutMs ?? 10000);
-        })
-      ]);
-    } catch (_) {
-      // Fetch deliberately hides whether a failure was CORS or transport; do not invent a distinction.
-      return {success: false, code: 'unreachable', message: `Receiver unreachable or blocked by CORS at ${target}. Check the address and service. ${originHelp}`};
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  async function captureWithReceiver(payload, settings, io) {
-    let url;
-    try { url = new URL(settings.url); }
-    catch (_) { throw captureUrlError('receiver URL', settings.url, 'invalid address; include http:// or https://'); }
-    const host = url.hostname.toLowerCase();
-    const privateIp = /^(?:127|10)\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
-      /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host) ||
-      /^172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(host);
-    if (!['http:', 'https:'].includes(url.protocol) || !privateIp && host !== 'localhost' &&
-        !host.endsWith('.local') || url.username || url.password || url.pathname !== '/' ||
-        url.search || url.hash || !settings.token) {
-      throw captureUrlError('receiver URL', settings.url, 'invalid local receiver URL or token');
-    }
-    const base = url.origin;
-    const fetcher = io.fetch || globalThis.fetch;
-    const delay = io.delay || (ms => new Promise(resolve => setTimeout(resolve, ms)));
-    const validTimestamp = value => typeof value === 'string' &&
-      /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value) &&
-      Number.isFinite(Date.parse(value));
-    const validateReply = (endpoint, result, body, extraHeaders) => {
-      if (!result || typeof result !== 'object' || Array.isArray(result)) {
-        throw new Error(`invalid receiver ${endpoint} response`);
-      }
-      if (endpoint === 'already' && (typeof result.complete !== 'boolean' ||
-          result.complete && !validTimestamp(result.captured_at))) {
-        throw new Error('invalid receiver already response');
-      }
-      if (endpoint === 'evidence' && (result.sha256 !== extraHeaders['X-Content-SHA256'] ||
-          result.bytes !== body.byteLength || !['stored', 'reused'].includes(result.status))) {
-        throw new Error('invalid receiver evidence response');
-      }
-      if (endpoint === 'completion' && (!['published', 'reused'].includes(result.status) ||
-          !validTimestamp(result.captured_at))) {
-        throw new Error('invalid receiver completion response');
-      }
-      return result;
-    };
-    const request = async (endpoint, method, body, extraHeaders = {}) => {
-      const replyType = endpoint.slice('/v1/'.length);
-      let lastNetworkError = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const controller = new AbortController();
-        let timeout;
-        let response;
-        let result;
-        try {
-          result = await Promise.race([
-            (async () => {
-              response = await fetcher(base + endpoint, {method, body,
-                credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal: controller.signal,
-                headers: {'X-Capture-Token': settings.token,
-                  'Content-Type': body instanceof Uint8Array ? 'application/octet-stream' : 'application/json',
-                  ...extraHeaders}});
-              let parsed;
-              try {
-                parsed = await response.json();
-              } catch (error) {
-                if (controller.signal.aborted || error?.name === 'AbortError') throw error;
-                throw new Error('invalid receiver JSON response');
-              }
-              return parsed;
-            })(),
-            new Promise((_resolve, reject) => {
-              timeout = setTimeout(() => {
-                controller.abort();
-                const error = new Error('receiver request timed out');
-                error.name = 'AbortError';
-                reject(error);
-              }, io.timeoutMs ?? 10000);
-            })
-          ]);
-        } catch (error) {
-          if (response && !response.ok && (error instanceof TypeError || error?.name === 'AbortError')) {
-            // Headers establish an HTTP rejection even when its diagnostic body stalls.
-            result = {};
-          } else {
-            if (!(error instanceof TypeError) && error?.name !== 'AbortError') throw error;
-            lastNetworkError = error;
-            if (attempt === 2) break;
-            await delay(200 * (attempt + 1));
-            continue;
-          }
-        } finally {
-          clearTimeout(timeout);
-        }
-        if (response.ok) return validateReply(replyType, result, body, extraHeaders);
-        if (![408, 429].includes(response.status) && response.status < 500) {
-          throw new Error(`receiver HTTP ${response.status}: ${result.error || 'rejected'}`);
-        }
-        if (attempt === 2) throw new Error(`receiver HTTP ${response.status}: ${result.error || 'transient failure'}`);
-        await delay(200 * (attempt + 1));
-      }
-      const failure = new Error(`receiver transport unavailable: ${lastNetworkError?.message || 'network or redirect failure'}`);
-      failure.receiverTransportFailure = true;
-      throw failure;
-    };
-    try {
-      const already = await request('/v1/already', 'POST', JSON.stringify({identity: payload.identity}));
-      if (already.complete === true) {
-        return {storage: 'receiver', status: 'already', captured_at: already.captured_at};
-      }
-      if (io.verifyOnly === true) return {storage: 'receiver', status: 'missing'};
-      let publication = null;
-      await exportProductCapture(payload, {
-        attemptId: io.attemptId,
-        fetchImage: io.fetchImage,
-        saveBytes: async (filename, bytes) => {
-          if (filename.endsWith('/complete.json')) {
-            publication = await request('/v1/completion', 'POST', JSON.stringify({
-              bundle: filename.slice(0, -'/complete.json'.length),
-              record: JSON.parse(new TextDecoder().decode(bytes))
-            }));
-            return;
-          }
-          const digest = await captureSha256(bytes);
-          await request('/v1/evidence', 'PUT', bytes, {
-            'X-Capture-Path': filename, 'X-Capture-Domain': payload.identity.domain,
-            'X-Content-SHA256': digest});
-        }
-      });
-      return {storage: 'receiver', status: publication.status, captured_at: publication.captured_at};
-    } catch (error) {
-      if (io.verifyOnly === true) throw error;
-      if (!error.receiverTransportFailure) throw error;
-      const record = await io.download();
-      return {storage: 'downloads', status: 'fallback', reason: 'receiver transport unavailable', record};
-    }
   }
 
   function captureResultMessage(result) {
@@ -1872,9 +1864,13 @@
     recordCaptureFailure,
     buildCaptureCompletion,
     exportProductCapture,
-    captureWithReceiver,
+    SETTINGS_KEY,
+    CREDENTIALS_KEY,
+    createSettingsStore,
+    settingsStorage,
+    captureSha256,
+    captureUrlError,
     validateReceiverSettings,
-    testReceiverConnection,
     captureResultMessage,
     saveCaptureDownload,
     sanitizeFolderPath,

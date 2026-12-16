@@ -104,7 +104,8 @@ class BravissimoBrowser(unittest.TestCase):
                 }""")
                 page.add_script_tag(content=
                     background[background.index('function chromeCallback('):background.index('async function takeoverTabComplete(')]+
-                    background[background.index('function takeoverSameUrl('):background.index('async function assertAutoCaptureAllowed(')]+
+                    background[background.index('const takeoverPublications'):background.index('function observeTakeoverHttp(')]+
+                    background[background.index('function takeoverMessage('):background.index('async function assertAutoCaptureAllowed(')]+
                     background[background.index('chrome.runtime.onMessage.addListener(',background.index('// Product capture is always local.')):background.index('/*\n  The product capture path')])
                 result=page.evaluate("""async config => {
                   globalThis.previousCaptureStates=new Map(); globalThis.loadCaptureSiteConfig=async()=>config;
@@ -117,8 +118,13 @@ class BravissimoBrowser(unittest.TestCase):
                     const reader=new FileReader(); reader.onload=()=>resolve(reader.result);reader.readAsDataURL(blob);});
                   PageImageSaverHelpers.saveCaptureDownload=async(_chrome,data,path)=>{
                     files[path]=Array.from(Uint8Array.from(atob(data.split(',')[1]),c=>c.charCodeAt(0)));};
-                  chrome.storage={local:{get:(_key,reply)=>reply({catalogTakeoverTabId:7})}};
-                  chrome.tabs={get:(_id,reply)=>reply({id:7,url:window.location.href})};
+                  chrome.storage={local:{get:(_key,reply)=>reply({catalogTakeoverTabId:7,catalogTakeoverRun:structuredClone(saved)})}};
+                  const tabEvent = {addListener() {},removeListener() {}};
+                  chrome.tabs={onRemoved:tabEvent,onUpdated:tabEvent,
+                    sendMessage:(id,msg,reply)=>{
+                      if(id!==7 || msg.action!=='takeoverDocumentCheck') throw new Error('Unexpected tab message');
+                      reply({success:true,documentId:takeoverDocumentId,url:window.location.href});},
+                    get:(_id,reply)=>reply({id:7,url:window.location.href})};
                   chrome.runtime.sendMessage=(message,reply)=>{
                     for(const listener of captureListeners)
                       if(listener(message,{tab:{id:7,url:window.location.href},url:window.location.href},reply)) return;

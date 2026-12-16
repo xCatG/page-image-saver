@@ -5,6 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const http = require('node:http');
 const helpers = require('../extension_helpers.js');
+const {captureWithReceiver} = require('../receiver_transport.js');
 
 const payload = {
   identity: {domain: 'shop.example.test', product_url: 'https://shop.example.test/bra',
@@ -22,7 +23,7 @@ const ok = (body, status = 200) => ({ok: status >= 200 && status < 300, status,
 
 test('receiver sends authenticated evidence before completion and returns verified result', async () => {
   const calls = [];
-  const result = await helpers.captureWithReceiver(payload, settings, {
+  const result = await captureWithReceiver(payload, settings, {
     fetch: async (url, options) => {
       calls.push({url, options});
       if (url.endsWith('/already')) return ok({complete: false});
@@ -48,7 +49,7 @@ test('receiver sends authenticated evidence before completion and returns verifi
 
 test('transient receiver error retries a bounded number and then succeeds', async () => {
   let attempts = 0;
-  const result = await helpers.captureWithReceiver(payload, settings, {
+  const result = await captureWithReceiver(payload, settings, {
     fetch: async url => {
       attempts++;
       if (attempts < 3) return ok({error: 'busy'}, 503);
@@ -63,7 +64,7 @@ test('transient receiver error retries a bounded number and then succeeds', asyn
 test('verify-only receiver check never acquires media or exports on a missing identity', async () => {
   let images = 0;
   let downloads = 0;
-  const result = await helpers.captureWithReceiver({identity: payload.identity}, settings, {
+  const result = await captureWithReceiver({identity: payload.identity}, settings, {
     verifyOnly: true,
     fetch: async () => ok({complete: false}),
     fetchImage: async () => { images++; throw Error('unexpected image fetch'); },
@@ -77,7 +78,7 @@ test('verify-only receiver check never acquires media or exports on a missing id
 test('unreachable receiver uses Downloads fallback and never calls cloud', async () => {
   let attempts = 0;
   let downloaded = 0;
-  const result = await helpers.captureWithReceiver(payload, settings, {
+  const result = await captureWithReceiver(payload, settings, {
     fetch: async () => { attempts++; throw new TypeError('Failed to fetch'); },
     download: async () => { downloaded++; return {captured_at: payload.captured_at}; },
     delay: async () => {}
@@ -90,7 +91,7 @@ test('unreachable receiver uses Downloads fallback and never calls cloud', async
 
 test('receiver request timeout is bounded and falls back to Downloads', async () => {
   let attempts = 0;
-  const result = await helpers.captureWithReceiver(payload, settings, {
+  const result = await captureWithReceiver(payload, settings, {
     timeoutMs: 5,
     fetch: async (_url, options) => {
       attempts++;
@@ -110,7 +111,7 @@ test('receiver request timeout is bounded and falls back to Downloads', async ()
 test('response body stall is covered by the receiver deadline', async () => {
   let attempts = 0;
   const started = Date.now();
-  const result = await helpers.captureWithReceiver(payload, settings, {
+  const result = await captureWithReceiver(payload, settings, {
     timeoutMs: 5,
     fetch: async () => { attempts++; return {ok: true, status: 200,
       json: () => new Promise(resolve => setTimeout(() => resolve({complete: true,
@@ -126,7 +127,7 @@ test('known HTTP rejection headers stay explicit when the error body stalls', as
   for (const status of [401, 409]) {
     let attempts = 0;
     let downloads = 0;
-    await assert.rejects(() => helpers.captureWithReceiver(payload, settings, {
+    await assert.rejects(() => captureWithReceiver(payload, settings, {
       timeoutMs: 5,
       fetch: async () => { attempts++; return {ok: false, status,
         json: () => new Promise(() => {})}; },
@@ -140,7 +141,7 @@ test('known HTTP rejection headers stay explicit when the error body stalls', as
 test('known retryable HTTP headers exhaust explicitly when the error body stalls', async () => {
   let attempts = 0;
   let downloads = 0;
-  await assert.rejects(() => helpers.captureWithReceiver(payload, settings, {
+  await assert.rejects(() => captureWithReceiver(payload, settings, {
     timeoutMs: 5,
     fetch: async () => { attempts++; return {ok: false, status: 503,
       json: () => new Promise(() => {})}; },
@@ -152,21 +153,21 @@ test('known retryable HTTP headers exhaust explicitly when the error body stalls
 
 test('syntactically valid but invalid receiver replies never announce success', async () => {
   for (const body of [{}, {complete: true}, {complete: 'false'}]) {
-    await assert.rejects(() => helpers.captureWithReceiver(payload, settings, {
+    await assert.rejects(() => captureWithReceiver(payload, settings, {
       fetch: async () => ok(body), download: async () => { throw new Error('unexpected fallback'); },
       delay: async () => {}
     }), /invalid receiver .*response/);
   }
   for (const badEvidence of [() => ({}), () => ({sha256: '0'.repeat(64), bytes: 1, status: 'stored'}),
     options => ({sha256: options.headers['X-Content-SHA256'], bytes: 999, status: 'stored'})]) {
-    await assert.rejects(() => helpers.captureWithReceiver(payload, settings, {
+    await assert.rejects(() => captureWithReceiver(payload, settings, {
       fetch: async (url, options) => url.endsWith('/already') ? ok({complete: false}) :
         url.endsWith('/evidence') ? ok(badEvidence(options), 201) : ok({status: 'published', captured_at: payload.captured_at}, 201),
       fetchImage: async () => ({bytes: new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])}),
       download: async () => { throw new Error('unexpected fallback'); }, delay: async () => {}
     }), /invalid receiver evidence response/);
   }
-  await assert.rejects(() => helpers.captureWithReceiver(payload, settings, {
+  await assert.rejects(() => captureWithReceiver(payload, settings, {
     fetch: async (url, options) => url.endsWith('/already') ? ok({complete: false}) :
       url.endsWith('/evidence') ? ok({sha256: options.headers['X-Content-SHA256'],
         bytes: options.body.byteLength, status: 'stored'}, 201) : ok({}),
@@ -189,7 +190,7 @@ test('receiver redirect never forwards token or capture bytes', async () => {
   await Promise.all([new Promise(resolve => destination.listen(0, '127.0.0.1', resolve)),
     new Promise(resolve => first.listen(0, '127.0.0.1', resolve))]);
   try {
-    const result = await helpers.captureWithReceiver(payload,
+    const result = await captureWithReceiver(payload,
       {...settings, url: `http://127.0.0.1:${first.address().port}`},
       {fetch: globalThis.fetch, delay: async () => {}, download: async () => ({})});
     assert.equal(result.storage, 'downloads');
@@ -204,7 +205,7 @@ test('receiver redirect never forwards token or capture bytes', async () => {
 test('auth and conflict errors remain explicit and do not fall through to Downloads', async () => {
   for (const status of [400, 401, 403, 409]) {
     let attempts = 0;
-    await assert.rejects(() => helpers.captureWithReceiver(payload, settings, {
+    await assert.rejects(() => captureWithReceiver(payload, settings, {
       fetch: async () => { attempts++; return ok({error: 'rejected'}, status); },
       download: async () => { throw new Error('unexpected fallback'); }, delay: async () => {}
     }), new RegExp(`receiver HTTP ${status}`));
@@ -214,7 +215,7 @@ test('auth and conflict errors remain explicit and do not fall through to Downlo
 
 test('malformed receiver reply is an explicit protocol failure', async () => {
   let downloaded = 0;
-  await assert.rejects(() => helpers.captureWithReceiver(payload, settings, {
+  await assert.rejects(() => captureWithReceiver(payload, settings, {
     fetch: async () => ({ok: false, status: 409, json: async () => { throw new TypeError('bad JSON'); }}),
     download: async () => { downloaded++; }, delay: async () => {}
   }), /invalid receiver JSON/);
@@ -227,27 +228,28 @@ test('capture result message points receiver and Downloads results to the right 
   assert.match(helpers.captureResultMessage({storage: 'downloads', status: 'fallback'}), /capture-import/);
 });
 
-test('background capture message selects receiver without using cloud settings', async () => {
+test('background boots with receiver transport and selects it for local capture', async () => {
   const listeners = [];
   const event = () => ({addListener(listener) { listeners.push(listener); }});
   const passive = () => ({addListener() {}});
   const responses = [];
   const calls = [];
   const sandbox = {
-    PageImageSaverHelpers: helpers, PageImageSaverTakeover: require('../takeover_runner.js'),
-    Blob, URL, Uint8Array, ArrayBuffer, atob, btoa,
+    AbortController, Blob, URL, Uint8Array, ArrayBuffer, atob, btoa,
     navigator: {userAgent: 'Chrome'}, console: {log() {}, warn() {}, error() {}},
     setTimeout: () => 1, clearTimeout() {},
     fetch: async url => { calls.push(url); return ok({complete: true, captured_at: payload.captured_at}); },
     chrome: {
       runtime: {onMessage: event(), onInstalled: passive(), onStartup: passive(), lastError: null},
-      webRequest: {onCompleted: passive()},
+      webRequest: {onCompleted: passive(), onBeforeRedirect: passive(), onErrorOccurred: passive()},
       alarms: {onAlarm: passive(), create() {}},
       storage: {sync: {get: (_key, callback) => callback({imageUploaderSettings: {
-        receiver: settings, useS3: true, s3: {bucketName: 'old-cloud', accessKeyId: 'old', secretAccessKey: 'old'},
-        r2: {}, local: {enabled: false}
-      }})}, local: {get: (_key, callback) => callback({failedUploads: []}),
-        set: (_value, callback) => callback?.()}, onChanged: passive()},
+        receiver: {enabled: true, url: settings.url},
+        s3: {bucketName: 'old-cloud'}, local: {enabled: false}
+      }})}, local: {get: (_key, callback) => callback({imageUploaderCredentials: {credentials: {
+        receiver: {url: settings.url, token: settings.token},
+        s3: {accessKeyId: 'fixture-access', secretAccessKey: 'fixture-secret'}
+      }}})}, onChanged: passive()},
       contextMenus: {removeAll: callback => callback(), create() {}, onClicked: passive()},
       notifications: {create() {}}, action: {onClicked: passive()}, commands: {onCommand: passive()},
       scripting: {executeScript: async () => []},
@@ -255,11 +257,15 @@ test('background capture message selects receiver without using cloud settings',
       downloads: {search: (_query, callback) => callback([]), download() {throw new Error('cloud/download called');}}
     }
   };
-  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
   const source = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8')
-    .replace("import './extension_helpers.js';", '')
-    .replace("import './takeover_runner.js';", '');
-  vm.runInNewContext(source, sandbox, {filename: 'background.js'});
+    .replace("import {putCloudObject} from './cloud_upload.mjs';", '')
+    .replace(/^import '\.\/([^']+)';$/gm, (_line, filename) => {
+      const dependency = fs.readFileSync(path.join(__dirname, '..', filename), 'utf8');
+      vm.runInContext(dependency, sandbox, {filename});
+      return '';
+    });
+  vm.runInContext(source, sandbox, {filename: 'background.js'});
   for (const listener of listeners) {
     listener({action: 'captureProductLocal', payload}, {tab: {id: 1}}, response => responses.push(response));
   }
@@ -271,7 +277,7 @@ test('background capture message selects receiver without using cloud settings',
   assert.equal(responses[0].storage, 'receiver');
 });
 test('malformed receiver URL has a named step and value, without disclosing its token', async () => {
-  await assert.rejects(() => helpers.captureWithReceiver(payload,
+  await assert.rejects(() => captureWithReceiver(payload,
     {...settings, url: '192.168.1.100:8765', token: 'do-not-log-me'}, {}), error =>
     /receiver URL/.test(error.message) && /192\.168\.1\.100:8765/.test(error.message) && !error.message.includes('do-not-log-me'));
 });

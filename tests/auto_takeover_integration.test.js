@@ -308,6 +308,57 @@ test('manual, page-load and takeover capture use the unresolved identity with no
   assert.match(helpers.captureResultMessage(typed), /Product saved to the local receiver/);
 });
 
+test('non-lazy selected capture keeps polling color without adopting replacement rows', async () => {
+  const helpers = require('../extension_helpers.js');
+  const url = 'https://shop.example.test/bra';
+  const red = [url + '-red.png', url + '-red-detail.png'];
+  const blue = [url + '-blue.png'];
+  const controls = {'capture-image-mode': {value: 'selected'}, 'capture-color-policy': {value: 'color'},
+    'capture-scope': {value: 'review'}, 'capture-scope-reason': {value: ''}};
+  let selected = red;
+  let color = 'Blue';
+  let advance = () => { selected = blue; };
+  const sent = [];
+  const sandbox = {
+    document: {getElementById: id => controls[id]},
+    loadCaptureSiteConfig: async () => ({product: {}}),
+    assertTakeoverBinding() {}, captureCanonicalUrl: () => url,
+    capturePageProduct: () => ({name: 'Bra', color}),
+    capturePageProductEvidence: () => ({facts: {name: 'Bra', color}}),
+    captureSwatchColor: () => color, captureSelectedColor: product => product.color,
+    capturePageHtml: () => '<p>Bra</p>', captureGallery: () => [...selected],
+    previousCaptureStates: new Map([[url, {color: 'Red', gallery: red}]]),
+    chrome: {runtime: {sendMessage(message, callback) {
+      sent.push(message);
+      callback({success: true});
+    }}},
+    PageImageSaverHelpers: {...helpers, waitForCaptureState(read, previous, options) {
+      let now = 0;
+      return helpers.waitForCaptureState(read, previous, {...options, timeoutMs: 500,
+        now: () => now, delay: async ms => { now += ms; advance(); }});
+    }}
+  };
+  const start = source.indexOf('async function captureCurrentProduct(');
+  vm.runInNewContext(source.slice(start, source.indexOf('function takeoverRequest(', start)), sandbox);
+
+  await assert.rejects(() => sandbox.captureCurrentProduct({manual: true}),
+    /Image selection changed.*click Capture again/);
+  assert.equal(sent.length, 0);
+
+  selected = [...red].reverse();
+  advance = () => {};
+  await assert.rejects(() => sandbox.captureCurrentProduct({manual: true}), /color\/gallery transition timeout/);
+  assert.equal(sent.length, 0);
+
+  selected = blue;
+  color = 'Red';
+  advance = () => { color = 'Blue'; };
+  await sandbox.captureCurrentProduct({manual: true});
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].payload.identity.selected_color, 'Blue');
+  assert.deepEqual(sent[0].payload.images.map(image => image.original_url), blue);
+});
+
 async function integratedAuto(stage) {
   const backgroundSource = fs.readFileSync(path.join(__dirname, '..', 'background.js'), 'utf8');
   const listeners = [];
@@ -319,7 +370,8 @@ async function integratedAuto(stage) {
     URL, Date, Promise, console,
     chrome: {
       runtime: {lastError: null, onMessage: event(), onStartup: passive()},
-      webRequest: {onCompleted: passive(), onHeadersReceived: passive()},
+      webRequest: {onCompleted: passive(), onHeadersReceived: passive(),
+        onBeforeRedirect: passive(), onErrorOccurred: passive()},
       alarms: {onAlarm: passive(), clear() {}, create() {}},
       notifications: {create() {}},
       storage: {local: {get(key, cb) { cb({[key]: stored[key]}); }, set(value, cb) {
@@ -330,7 +382,7 @@ async function integratedAuto(stage) {
     PageImageSaverTakeover: {createTakeoverRunner() {
       return {read: async () => stored.catalogTakeoverRun};
     }},
-    PageImageSaverHelpers: {captureWithReceiver: async (_payload, _settings, io) => {
+    PageImageSaverReceiverTransport: {captureWithReceiver: async (_payload, _settings, io) => {
       await io.fetchImage('https://shop.example.test/bra.png');
       return {storage: 'receiver', status: 'published'};
     }},
@@ -343,7 +395,10 @@ async function integratedAuto(stage) {
   background.globalThis = background;
   vm.createContext(background);
   const prefix = backgroundSource.slice(0, backgroundSource.indexOf('// Product capture is always local.'))
-    .replace("import './extension_helpers.js';", '').replace("import './takeover_runner.js';", '');
+    .replace("import './extension_helpers.js';", '')
+    .replace("import './receiver_transport.js';", '')
+    .replace("import './takeover_runner.js';", '')
+    .replace("import {putCloudObject} from './cloud_upload.mjs';", '');
   vm.runInContext(prefix, background);
   const captureStart = backgroundSource.indexOf('chrome.runtime.onMessage.addListener(',
     backgroundSource.indexOf('// Product capture is always local.'));
