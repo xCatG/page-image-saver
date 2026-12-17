@@ -34,7 +34,8 @@ function loadFixture(row) {
   const markers = stockWidget ? [{matches: selector =>
     selector === '.notify-panel-form .notify-panel-captcha[data-sitekey]'}] : [];
   const document = {
-    title: row.product.name, body: {innerText: row.product.name},
+    title: html.match(/<title>([^<]*)<\/title>/)?.[1].trim() || row.product.name,
+    body: {innerText: row.product.name},
     querySelector: selector => fields[selector] || null,
     querySelectorAll: selector => ({
       'script[type="application/ld+json"]': [script],
@@ -89,6 +90,119 @@ test('Pour Moi keeps zoom originals and ignores duplicates, logo and another sty
   sandbox.window.location = new URL(row.url.replace('95494', '99353'));
   binding.expectedUrl = sandbox.window.location.href;
   await assert.rejects(sandbox.captureCurrentProduct({manual: false, binding}), /differs from the visited style/);
+});
+
+const roxanne = {
+  site: 'www.pourmoiclothing.com',
+  file: 'pourmoi-roxanne.html',
+  url: 'https://www.pourmoiclothing.com/products/roxanne-embroidered-non-padded-underwired-bra/',
+  product: {name: 'Roxanne Embroidered Non-Padded Underwired Bra B-G - Black/Red/Pink'}
+};
+
+test('Pour Moi captures Roxanne with matching name and page-title colours', async () => {
+  const {sandbox, state, binding} = loadFixture(roxanne);
+  await sandbox.captureCurrentProduct({manual: false, binding});
+  assert.equal(state.payload.identity.selected_color, 'Black/Red/Pink');
+  assert.equal(state.payload.product.color, 'Black/Red/Pink');
+  assert.equal(state.payload.jsonld.jsonld[0].color, undefined);
+  assert.equal(state.payload.jsonld.microdata.color, 'Black/Red/Pink');
+  const evidence = state.payload.jsonld;
+  assert.equal(evidence.fact_source, 'microdata');
+  assert.deepEqual(evidence.microdata.field_sources, {
+    name: 'Product JSON-LD name',
+    sku: 'Product JSON-LD sku',
+    productID: 'Visited URL styleid confirmed by Product JSON-LD url',
+    color: 'Product JSON-LD name suffix confirmed by the page title',
+    price: 'Product JSON-LD offer price',
+    priceCurrency: 'Product JSON-LD offer priceCurrency'
+  });
+});
+
+test('Pour Moi rejects fallback from an earlier graph Product with a different URL', () => {
+  const {config, sandbox, document, script} = loadFixture(roxanne);
+  const product = JSON.parse(script.textContent);
+  const other = {textContent: JSON.stringify({'@graph': [
+    {...product, url: roxanne.url.replace(/roxanne[^/]+/, 'other-bra'), name: 'Other Bra - Blue', sku: 'OTHER'}
+  ]})};
+  script.textContent = JSON.stringify({...product, color: 'Red'});
+  document.title = 'Other Bra in Blue | Pour Moi Clothing';
+  const queryAll = document.querySelectorAll;
+  document.querySelectorAll = selector => selector === 'script[type="application/ld+json"]'
+    ? [other, script] : queryAll(selector);
+  assert.throws(() => sandbox.capturePageProductEvidence(config), /missing structured colour/);
+});
+
+test('Pour Moi trims the fallback SKU for the receiver', () => {
+  const {config, sandbox, script} = loadFixture(roxanne);
+  const product = JSON.parse(script.textContent);
+  product.sku = ` ${product.sku} `;
+  script.textContent = JSON.stringify(product);
+  const fallback = sandbox.capturePageProductEvidence(config);
+  assert.equal(fallback.facts.sku, '22510.895');
+  assert.equal(fallback.microdata.sku, fallback.facts.sku);
+  script.textContent = JSON.stringify({...product, color: 'Red'});
+  assert.equal(sandbox.capturePageProductEvidence(config).facts.sku, product.sku);
+});
+
+test('Pour Moi accepts a full colour containing " in " at the end of the title', () => {
+  const {config, sandbox, document, script} = loadFixture(roxanne);
+  const product = JSON.parse(script.textContent);
+  script.textContent = JSON.stringify({...product, name: 'Roxanne Bra - Black in Bloom'});
+  document.title = 'Roxanne Bra in Black in Bloom | Pour Moi Clothing';
+  assert.equal(sandbox.capturePageProductEvidence(config).facts.color, 'Black in Bloom');
+  for (const name of ['Roxanne Bra - Bloom', 'Other Bra - Black in Bloom']) {
+    script.textContent = JSON.stringify({...product, name});
+    assert.throws(() => sandbox.capturePageProductEvidence(config), /missing structured colour/);
+  }
+  script.textContent = JSON.stringify({...product, name: 'Roxanne Bra - Black in Bloom'});
+  document.title = 'Roxanne Bra in Blue in Bloom | Pour Moi Clothing';
+  assert.throws(() => sandbox.capturePageProductEvidence(config), /missing structured colour/);
+});
+
+test('Pour Moi trims whitespace around the title before comparing the name', () => {
+  const {config, sandbox, document} = loadFixture(roxanne);
+  document.title = ' ' + document.title.replace(' | Pour Moi', '  | Pour Moi');
+  assert.equal(sandbox.capturePageProductEvidence(config).facts.color, 'Black/Red/Pink');
+});
+
+test('Pour Moi uses the last separators when structured colour is empty', () => {
+  const {config, sandbox, document, script} = loadFixture(roxanne);
+  const product = JSON.parse(script.textContent);
+  product.name = 'Roxanne in Bloom - Non-Padded Bra B-G - Black/Red/Pink';
+  document.title = 'Roxanne in Bloom - Non-Padded Bra B-G in Black/Red/Pink | Pour Moi Clothing';
+  for (const color of [null, '', '   ', []]) {
+    script.textContent = JSON.stringify({...product, color});
+    assert.equal(sandbox.capturePageProductEvidence(config).facts.color, 'Black/Red/Pink');
+  }
+});
+
+test('Pour Moi rejects missing or conflicting name and title colour evidence', () => {
+  const {config, sandbox, document, script} = loadFixture(roxanne);
+  const product = JSON.parse(script.textContent);
+  const title = document.title;
+  for (const [name, pageTitle] of [
+    [product.name, title.replace('Black/Red/Pink', 'Black')],
+    [product.name.replace(' - Black/Red/Pink', ''), title],
+    [product.name, title.replace(' in Black/Red/Pink', '')],
+    [product.name, title.replace(' | Pour Moi Clothing', '')]
+  ]) {
+    script.textContent = JSON.stringify({...product, name});
+    document.title = pageTitle;
+    assert.throws(() => sandbox.capturePageProductEvidence(config), /missing structured colour/);
+  }
+});
+
+test('Pour Moi keeps existing structured colour when the name and title disagree', () => {
+  const {config, sandbox, document, script} = loadFixture(roxanne);
+  const product = JSON.parse(script.textContent);
+  document.title = 'Roxanne in Rose | Pour Moi Clothing';
+  for (const color of ['Black', ['True Blue', 'Mist']]) {
+    script.textContent = JSON.stringify({...product, color});
+    const evidence = sandbox.capturePageProductEvidence(config);
+    assert.equal(evidence.facts.color, String(color));
+    assert.equal(evidence.fact_source, 'jsonld');
+    assert.equal(evidence.microdata, null);
+  }
 });
 
 test('Panache ignores other SKU images and a stale colour page cannot capture as the visited URL', async () => {
