@@ -220,6 +220,39 @@ class SavedPages(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "rendered gallery does not match"):
             page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
 
+    def test_prima_donna_december_image_order(self):
+        for product_id in ("0161811ZWA", "0141886ZWA"):
+            with self.subTest(product_id=product_id):
+                row = next(r for r in ROWS if r.get("id") == product_id)
+                page, config = self.open(row)
+                expected = page.evaluate("""() => [
+                    document.querySelector('meta[property="og:image"]').content,
+                    ...captureJsonLd()[0].image
+                ]""")
+                self.assertEqual(page.evaluate("config => captureGallery(config, 'site')", config), expected)
+
+    def test_prima_donna_foreign_rendered_hero_is_unbound(self):
+        foreign = next(r for r in ROWS if r.get("id") == "0141886ZWA")
+        other_page, _ = self.open(foreign)
+        other_hero = other_page.locator('meta[property="og:image"]').get_attribute("content")
+        row = next(r for r in ROWS if r.get("id") == "0161811ZWA")
+        page, config = self.open(row)
+        original = page.evaluate("config => captureGallery(config, 'site')", config)
+        page.evaluate("""otherHero => {
+            const gallery = document.querySelector('[data-sentry-element="ProductImagesContainer"]');
+            const [first, second] = gallery.querySelectorAll('img[srcset]');
+            second.after(first);
+            document.querySelector('meta[property="og:image"]').content = otherHero;
+            const img = document.createElement('img');
+            img.srcset = otherHero;
+            second.after(img);
+        }""", other_hero)
+        evidence = page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
+        self.assertEqual(evidence["microdata"]["productID"], row["id"])
+        self.assertEqual(evidence["images"], original[1:])
+        self.assertNotIn(other_hero, evidence["images"])
+        self.assertIn(other_hero, evidence["microdata"]["unbound_rendered_images"])
+
     def test_prima_donna_mixed_gallery_is_rejected_or_unbound(self):
         row = next(r for r in ROWS if r.get("id") == "0141886ZWA")
         page, config = self.open(row)

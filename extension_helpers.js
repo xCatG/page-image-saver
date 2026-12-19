@@ -1946,7 +1946,10 @@
     if (!distinctRendered.includes(mediaKey(hero)) || matches.length < Math.min(2, imageKeys.size))
       fail('rendered gallery does not match ProductGroup and canonical hero');
     const otherColors = new Set(group.hasVariant.filter(item => item.productID !== id).flatMap(variantMediaKeys));
-    const boundImages = [...new Set([hero, ...images])];
+    const heroFilename = new URL(hero).pathname.split('/').pop();
+    const heroStyle = new RegExp(`(^|[^0-9])${id.slice(0, 7)}([^0-9]|$)`);
+    const heroBound = imageKeys.has(mediaKey(hero)) || heroStyle.test(heroFilename);
+    const boundImages = [...new Set(heroBound ? [hero, ...images] : images)];
     const boundKeys = new Set(boundImages.map(mediaKey));
     if ([...boundKeys, ...distinctRendered].some(key => otherColors.has(key) && !selectedKeys.has(key)))
       fail('gallery contains another variant image without selected-variant sharing evidence');
