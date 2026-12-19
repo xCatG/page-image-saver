@@ -1941,14 +1941,17 @@
       return mediaKey(raw);
     });
     const hero = primaryMediaUrl(doc.querySelector('meta[property="og:image"]')?.content, canonical, pattern);
+    const heroKey = mediaKey(hero);
     const distinctRendered = [...new Set(rendered)];
     const matches = distinctRendered.filter(url => imageKeys.has(url));
-    if (!distinctRendered.includes(mediaKey(hero)) || matches.length < Math.min(2, imageKeys.size))
+    if (!distinctRendered.includes(heroKey) || matches.length < Math.min(2, imageKeys.size))
       fail('rendered gallery does not match ProductGroup and canonical hero');
     const otherColors = new Set(group.hasVariant.filter(item => item.productID !== id).flatMap(variantMediaKeys));
-    const heroFilename = new URL(hero).pathname.split('/').pop();
-    const heroStyle = new RegExp(`(^|[^0-9])${id.slice(0, 7)}([^0-9]|$)`);
-    const heroBound = imageKeys.has(mediaKey(hero)) || heroStyle.test(heroFilename);
+    const styleColor = new RegExp(`(^|[^0-9])${id.slice(0, 7)}-([a-z_]+)`, 'i');
+    const colorTag = raw => new URL(raw).pathname.split('/').pop().match(styleColor)?.[2].toLowerCase();
+    const heroTag = colorTag(hero);
+    const heroBound = imageKeys.has(heroKey) || distinctRendered[0] === heroKey ||
+      (heroTag && images.some(image => colorTag(image) === heroTag));
     const boundImages = [...new Set(heroBound ? [hero, ...images] : images)];
     const boundKeys = new Set(boundImages.map(mediaKey));
     if ([...boundKeys, ...distinctRendered].some(key => otherColors.has(key) && !selectedKeys.has(key)))

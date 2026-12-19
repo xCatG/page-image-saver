@@ -235,23 +235,44 @@ class SavedPages(unittest.TestCase):
         foreign = next(r for r in ROWS if r.get("id") == "0141886ZWA")
         other_page, _ = self.open(foreign)
         other_hero = other_page.locator('meta[property="og:image"]').get_attribute("content")
+        white_hero = (
+            "https://images.ctfassets.net/3zzevkhc8io9/1Ox7rM5piNrOnrbXLc9go0/"
+            "0d81f86c3f4323707f307ee26a2eedd5/"
+            "eservices_primadonna-lingerie-underwired_brafull_briefs-deauville-0161811-white0561811-white-277524.jpg"
+        )
+        row = next(r for r in ROWS if r.get("id") == "0161811ZWA")
+        for name, hero in (("First Night", other_hero), ("white Deauville", white_hero)):
+            with self.subTest(name=name):
+                page, config = self.open(row)
+                original = page.evaluate("config => captureGallery(config, 'site')", config)
+                page.evaluate("""otherHero => {
+                    const gallery = document.querySelector('[data-sentry-element="ProductImagesContainer"]');
+                    const [first, second] = gallery.querySelectorAll('img[srcset]');
+                    second.after(first);
+                    document.querySelector('meta[property="og:image"]').content = otherHero;
+                    const img = document.createElement('img');
+                    img.srcset = otherHero;
+                    second.after(img);
+                }""", hero)
+                evidence = page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
+                self.assertEqual(evidence["microdata"]["productID"], row["id"])
+                self.assertEqual(evidence["images"], original[1:])
+                self.assertNotIn(hero, evidence["images"])
+                self.assertIn(hero, evidence["microdata"]["unbound_rendered_images"])
+
+    def test_prima_donna_first_rendered_opaque_hero_preserves_gallery(self):
         row = next(r for r in ROWS if r.get("id") == "0161811ZWA")
         page, config = self.open(row)
         original = page.evaluate("config => captureGallery(config, 'site')", config)
-        page.evaluate("""otherHero => {
+        opaque_hero = "https://images.ctfassets.net/fixture/opaque.jpg"
+        page.evaluate("""opaqueHero => {
             const gallery = document.querySelector('[data-sentry-element="ProductImagesContainer"]');
-            const [first, second] = gallery.querySelectorAll('img[srcset]');
-            second.after(first);
-            document.querySelector('meta[property="og:image"]').content = otherHero;
-            const img = document.createElement('img');
-            img.srcset = otherHero;
-            second.after(img);
-        }""", other_hero)
+            gallery.querySelector('img[srcset]').srcset = opaqueHero;
+            document.querySelector('meta[property="og:image"]').content = opaqueHero;
+        }""", opaque_hero)
         evidence = page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
-        self.assertEqual(evidence["microdata"]["productID"], row["id"])
-        self.assertEqual(evidence["images"], original[1:])
-        self.assertNotIn(other_hero, evidence["images"])
-        self.assertIn(other_hero, evidence["microdata"]["unbound_rendered_images"])
+        self.assertEqual(evidence["images"], [opaque_hero, *original[1:]])
+        self.assertNotIn(opaque_hero, evidence["microdata"]["unbound_rendered_images"])
 
     def test_prima_donna_mixed_gallery_is_rejected_or_unbound(self):
         row = next(r for r in ROWS if r.get("id") == "0141886ZWA")
