@@ -67,3 +67,7 @@ object with validated USD price and one color per product. Native MP4s are
 captured with evidence; unresolved Brightcove instances are video gaps.
 Run `python tests/pd_sarrieri_browser.py -v` with cached Playwright Chromium.
 See [site smoke recipe](docs/sites/pd-sarrieri.md).
+
+- Cumulative listing denials are stored independently of runner saves and
+  checked before any subsequent click, navigation or completion. Prima Donna
+  listing API monitoring is restricted to its saved Algolia DSN host.

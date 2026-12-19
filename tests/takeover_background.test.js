@@ -32,7 +32,7 @@ test('Shopify feed download message keeps the port open and writes exactly one D
   assert.equal(downloads.length, 1);
 });
 
-function bridge() {
+function bridge(initialStored = null) {
   const tabRemoved = [];
   const webCompleted = [];
   const webHeaders = [];
@@ -42,9 +42,10 @@ function bridge() {
   const tab = {id: 7, status: 'loading', url: black};
   const stored = {catalogTakeoverRun: {domain: 'shop.example.test', status: 'running', generation: 2,
     current: {phase: 'product', url: black}}, catalogTakeoverTabId: 7};
+  if (initialStored) Object.assign(stored, structuredClone(initialStored));
   const controls = {beforeStop: null, documentId: 'doc-black'};
   let io;
-  const event = listeners => ({addListener(fn) { listeners.push(fn); },
+  const event = listeners => ({addListener(fn, filter, extra) { fn.registration = {filter, extra}; listeners.push(fn); },
     removeListener(fn) { const index = listeners.indexOf(fn); if (index >= 0) listeners.splice(index, 1); }});
   const passive = () => ({addListener() {}});
   const chrome = {
@@ -732,4 +733,121 @@ test('structured PDP validation reaches runner through actual content inspection
  page.document.title='Product';
  page.captureJsonLd=()=>{throw new Error('unexpected inspection failure');};
  await assert.rejects(b.io.load(row.url,{expect:'product'}),error=>error.code===undefined&&error.message==='unexpected inspection failure');
+});
+
+const listingConfig = require('../site_config/www.primadonna.com.json');
+const listingUrl = 'https://www.primadonna.com/en-us/lingerie';
+const listingNext = listingUrl + '?prod_pd-us_en-us%5Bpage%5D=2';
+const listingApi = 'https://20myln4bdk-dsn.algolia.net/1/indexes/*/queries';
+function listingRun() {
+  return {domain: listingConfig.domain, config: listingConfig, mode: 'discovery', status: 'running',
+    generation: 3, startedAt: '2026-12-18T20:00:00.000Z',
+    current: {phase:'listing',url:listingUrl}, listings:{queue:[listingUrl],visited:[]}};
+}
+function settledListing() {
+  return {kind:'listing',url:listingUrl,documentId:'listing-doc',products:['https://www.primadonna.com/en-us/p/a-0161811ZWA'],
+    next:listingNext,end:{type:'cumulative-grid',settled:true,terminal:false,current:1}};
+}
+function dispatchListingHttp(b, details) {
+  for (const listener of b.webHeaders) {
+    const filter = listener.registration.filter;
+    if (filter?.types?.includes(details.type) &&
+        filter.urls.some(pattern=>pattern === '<all_urls>' || details.url.startsWith(pattern.slice(0,-1))))
+      listener(details);
+  }
+}
+function installListingMock(b, onInspect = () => {}) {
+  const nav = [], clicks = [];
+  b.tab.status = 'complete';
+  b.chrome.tabs.create = (details,cb) => {
+    assert.equal(details.url,'about:blank');
+    b.tab.id = 8; b.tab.url = details.url; cb({...b.tab});
+  };
+  b.chrome.tabs.update = (id,details,cb) => {
+    assert.equal(b.stored.catalogTakeoverListingMonitor.tabId,id);
+    assert.equal(b.stored.catalogTakeoverTabId,id);
+    nav.push(details.url); b.tab.url = details.url; cb({...b.tab});
+  };
+  b.chrome.tabs.sendMessage = (id,message,cb) => {
+    if (message.action === 'takeoverAdvanceListing') clicks.push(message.expectedUrl);
+    if (message.action === 'takeoverInspect') onInspect(id);
+    cb({success:true,page:settledListing()});
+  };
+  return {nav,clicks};
+}
+
+test('initial settled grid accompanied by denied Algolia XHR is paused before any further listing action', async () => {
+  const b = bridge({catalogTakeoverRun:listingRun()});
+  const {nav,clicks} = installListingMock(b,id=>{
+    dispatchListingHttp(b,{type:'xmlhttprequest',tabId:id,url:listingApi,statusCode:429});
+  });
+  const response = await b.io.load(listingUrl,{expect:'listing'});
+  assert.equal(response.status,429);
+  assert.equal((await b.io.listingDenial(b.stored.catalogTakeoverRun)).status,429);
+  assert.deepEqual(nav,[listingUrl]);
+  const next = await b.io.load(listingNext,{expect:'listing'});
+  assert.equal(next.status,429);
+  assert.deepEqual(nav,[listingUrl]);
+  assert.deepEqual(clicks,[]);
+});
+
+test('denial between settled pages survives worker restart and denies click permission', async () => {
+  const b = bridge({catalogTakeoverRun:listingRun()});
+  const initial = installListingMock(b);
+  assert.equal((await b.io.load(listingUrl,{expect:'listing'})).end.settled,true);
+  const run = b.stored.catalogTakeoverRun;
+  run.listings.visited=[{url:listingUrl,next_url:listingNext,documentId:'listing-doc'}];
+  run.listings.queue=[listingNext];run.current={phase:'listing',url:listingNext};
+  const id = b.stored.catalogTakeoverTabId;
+  // Unrelated tab, host and Algolia tenant cannot poison this run.
+  dispatchListingHttp(b,{type:'xmlhttprequest',tabId:id+1,url:listingApi,statusCode:429});
+  dispatchListingHttp(b,{type:'xmlhttprequest',tabId:id,url:'https://unrelated.algolia.net/query',statusCode:429});
+  assert.equal(await b.io.listingDenial(run),null);
+  dispatchListingHttp(b,{type:'xmlhttprequest',tabId:id,url:listingApi,statusCode:403});
+  assert.equal((await b.io.load(listingNext,{expect:'listing'})).status,403);
+  assert.deepEqual(initial.clicks,[]);
+  assert.equal((await b.io.listingDenial(run)).status,403);
+  const restarted = bridge(b.stored);
+  restarted.tab.id=id;restarted.tab.url=listingUrl;restarted.tab.status='complete';
+  const afterRestart=installListingMock(restarted);
+  const result=await restarted.io.load(listingNext,{expect:'listing'});
+  assert.equal(result.status,403);
+  assert.deepEqual(afterRestart.nav,[]);
+  assert.deepEqual(afterRestart.clicks,[]);
+  const permission=await new Promise(resolve=>restarted.runtimeMessages[0]({
+    action:'takeoverListingClickAllowed',listingStartedAt:run.startedAt,expectedUrl:listingNext
+  },{tab:{id,url:listingUrl},url:listingUrl},resolve));
+  assert.equal(permission.allowed,false);
+  assert.match(permission.reason,/403/);
+  assert.deepEqual(initial.nav,[listingUrl]);
+});
+
+test('listing challenge header, API HTML or challenge redirect persists despite non-denial HTTP status', async () => {
+  for (const [url,statusCode,responseHeaders] of [
+    [listingApi,200,[{name:'cf-mitigated',value:'challenge'}]],
+    [listingApi,200,[{name:'content-type',value:'text/html; charset=utf-8'}]],
+    [listingUrl,302,[{name:'location',value:'/cdn-cgi/challenge-platform/fixture'}]]
+  ]) {
+    const b=bridge({catalogTakeoverRun:listingRun()});
+    installListingMock(b,id=>dispatchListingHttp(b,{type:'xmlhttprequest',tabId:id,url,statusCode,responseHeaders}));
+    const result=await b.io.load(listingUrl,{expect:'listing'});
+    assert.equal(result.kind,'challenge');
+    assert.match((await b.io.listingDenial(b.stored.catalogTakeoverRun)).reason,/challenge/);
+  }
+});
+
+
+test('between-click owned DOM challenge is persisted and unrelated tab report is ignored', async () => {
+  const b=bridge({catalogTakeoverRun:listingRun()});
+  installListingMock(b);
+  await b.io.load(listingUrl,{expect:'listing'});
+  const id=b.stored.catalogTakeoverTabId, run=b.stored.catalogTakeoverRun;
+  const report=tabId=>new Promise(resolve=>b.runtimeMessages[0]({
+    action:'takeoverListingChallenge',listingStartedAt:run.startedAt
+  },{tab:{id:tabId,url:listingUrl},url:listingUrl},resolve));
+  assert.equal((await report(id+1)).success,false);
+  assert.equal(await b.io.listingDenial(run),null);
+  assert.equal((await report(id)).success,true);
+  assert.match((await b.io.listingDenial(run)).reason,/challenge/);
+  assert.equal((await b.io.load(listingNext,{expect:'listing'})).kind,'challenge');
 });

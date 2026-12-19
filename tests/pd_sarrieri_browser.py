@@ -150,12 +150,23 @@ class SavedPages(unittest.TestCase):
             });
         }""", {"config":config,"p8":p8})
         result = page.evaluate("""({config, previous}) => advanceCumulativeListing(
-            config, 'https://sarrieri.com/en-us/collections/lingerie?page=5', previous, 'fixture')""",
+            config, 'https://sarrieri.com/en-us/collections/lingerie?page=5', previous, 'fixture', async () => true)""",
             {"config":config,"previous":row["url"]})
         self.assertTrue(result["end"]["settled"])
         self.assertEqual(len(result["products"]),180)
         self.assertEqual(result["end"]["current"],5)
         self.assertEqual(result["next"],"https://sarrieri.com/en-us/collections/lingerie?page=6")
+
+    def test_listing_click_requires_fresh_denial_authorization(self):
+        row = next(r for r in ROWS if r["file"] == "sarrieri-listing-4.html")
+        page, config = self.open(row)
+        page.evaluate("""() => { window.fixtureClicks = 0;
+            document.querySelector('collection-load-more button').addEventListener('click', () => window.fixtureClicks++); }""")
+        with self.assertRaisesRegex(Exception, "listing HTTP 429"):
+            page.evaluate("""({config, previous}) => advanceCumulativeListing(config,
+               'https://sarrieri.com/en-us/collections/lingerie?page=5', previous, 'fixture',
+               async () => { throw new Error('listing HTTP 429'); })""", {"config":config,"previous":row["url"]})
+        self.assertEqual(page.evaluate("window.fixtureClicks"), 0)
 
     def test_prima_donna_mixed_gallery_is_rejected_or_unbound(self):
         row = next(r for r in ROWS if r.get("id") == "0141886ZWA")
@@ -180,6 +191,35 @@ class SavedPages(unittest.TestCase):
         }""")
         with self.assertRaisesRegex(Exception, "rendered gallery does not match"):
             page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
+
+    def test_prima_donna_rejects_explicit_other_variant_group_or_hero(self):
+        row = next(r for r in ROWS if r.get("id") == "0141886ZWA")
+        for which in ("group", "hero", "shared"):
+            with self.subTest(which=which):
+                page, config = self.open(row)
+                page.evaluate("""which => {
+                    const script = document.querySelector('script[type="application/ld+json"]');
+                    const group = JSON.parse(script.textContent);
+                    const selected = group.hasVariant[0];
+                    const different = which === 'hero' ? document.querySelector('meta[property="og:image"]').content :
+                      'https://images.ctfassets.net/synthetic/blue.jpg';
+                    const gallery = document.querySelector('[data-sentry-element="ProductImagesContainer"]');
+                    if (which !== 'hero') {
+                        group.image.push(different);
+                        const img = document.createElement('img');
+                        img.srcset = different + '?w=480&fm=jpg';
+                        gallery.append(img);
+                    }
+                    if (which === 'shared') selected.image.push(different);
+                    group.hasVariant.push({productID:'0141886BLU',color:'blue',image:[different + '?w=200']});
+                    script.textContent = JSON.stringify(group);
+                }""", which)
+                if which == "shared":
+                    evidence = page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
+                    self.assertIn("https://images.ctfassets.net/synthetic/blue.jpg", evidence["images"])
+                else:
+                    with self.assertRaisesRegex(Exception, "another variant image"):
+                        page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
 
     def test_prima_donna_stale_selected_color_and_group_gallery_are_rejected(self):
         row = next(r for r in ROWS if r.get("id") == "0141886ZWA")

@@ -39,7 +39,9 @@ entry and three product URLs. Use this shape (fill in the exact URLs):
 The December ProductGroup JSON-LD gives the selected variant's product ID,
 colour and USD price, and untransformed images. The selected swatch, style
 colour, canonical metadata and rendered primary ProductImagesContainer must
-agree. Original group images plus the current canonical Open Graph hero are
+agree. A group image or canonical hero explicitly attributed to a different
+colour variant is rejected unless the selected variant independently lists
+the same image. Original group images plus the current canonical Open Graph hero are
 captured. Additional unbound rendered image URLs are recorded in the product
 evidence's `microdata.unbound_rendered_images`; they are excluded from capture.
 Contentful presentation parameters are removed for cross-checking rendered
@@ -65,6 +67,13 @@ images. Brightcove posters and recommendations are excluded from the image galle
 
 ## Discovery completion and video export
 
+The owned listing tab is monitored from before initial navigation until the
+run ends, including between UI clicks. Storefront and evidenced Algolia
+403/429 responses, explicit challenge response headers/URLs, unexpected HTML
+from the listing API and recognized listing DOM challenges persist a denial
+for the run across worker restarts. A fresh click or navigation checks that
+record before proceeding.
+
 Discovery requires consecutive successfully inspected pages beginning at page
 one, prior URL containment, valid page-local grid/control evidence and an
 explicit terminal marker. Prima Donna reconciles complete query-ID batches
@@ -81,8 +90,12 @@ totals. Native Shopify media select the highest MP4 height at or below 1080p
 (width breaks ties), from the primary product object. Playlists and embeds are
 excluded. Video bytes must carry an MP4 brand table, nonempty media data, a video track
 and actual dimensions consistent with the chosen rendition before hashing.
-The same site-native MP4 URL allowlist is enforced at fetch time with redirects
-refused. A denied request pauses the host even if receiver completion or
+Both the display track and visual sample-entry container dimensions must agree
+with the stated rendition and fit within 1920×1080. Validation checks container
+metadata and box structure; it does not decode the encoded samples. Credentialed
+MP4 acquisition uses the existing extension service-worker fetch context, as
+for image acquisition, with the coordinator-approved native URL allowlist
+checked at the fetch boundary and redirects refused. A denied request pauses the host even if receiver completion or
 Downloads publication fails; acquired evidence remains unverified if completion
 cannot be published. Legacy image-only receiver records have unknown video
 coverage in the run's `accounting.videoCoverageUnknown`; existing records

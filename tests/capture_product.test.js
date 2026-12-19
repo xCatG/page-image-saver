@@ -481,7 +481,7 @@ test('MP4 evidence is hashed; bad or denied renditions preserve image completion
   const payload = {identity:helpers.captureIdentity('https://shop.example.test/bra', 'url', 'Black'),
     product:{name:'Bra'}, captured_at:'2026-12-18T00:00:00Z',scope:{decision:'review',reason:'fixture'},
     html:'<html></html>',jsonld:[],images:[{original_url:imageUrl,fetched_url:imageUrl}],videos:[video]};
-  for (const outcome of ['valid','invalid','denied','upload','empty','oversized']) {
+  for (const outcome of ['valid','invalid','denied','upload','empty','oversized','sample-4k','sample-contradictory','sample-missing','sample-count']) {
     const saves = new Map();
     const result = await helpers.exportProductCapture(payload,{
       attemptId:'0123456789abcdef',
@@ -492,6 +492,20 @@ test('MP4 evidence is hashed; bad or denied renditions preserve image completion
         if (outcome === 'oversized') {
           const copy = Buffer.from(mp4); const offset = copy.indexOf('tkhd') - 4;
           copy.writeUInt32BE(2160 * 65536, offset + copy.readUInt32BE(offset) - 4);
+          return {bytes: copy};
+        }
+        if (outcome.startsWith('sample-')) {
+          const copy = Buffer.from(mp4);
+          const description = copy.indexOf('stsd');
+          const entry = copy.indexOf('avc1', description);
+          assert.equal(copy.readUInt16BE(entry + 28), 32);
+          assert.equal(copy.readUInt16BE(entry + 30), 32);
+          if (outcome === 'sample-missing') copy.write('free', description);
+          else if (outcome === 'sample-count') copy.writeUInt32BE(0, description + 8);
+          else {
+            copy.writeUInt16BE(outcome === 'sample-4k' ? 3840 : 64, entry + 28);
+            copy.writeUInt16BE(outcome === 'sample-4k' ? 2160 : 32, entry + 30);
+          }
           return {bytes: copy};
         }
         return {bytes:outcome === 'valid' || outcome === 'upload' ? mp4 : Buffer.from('<html>')};
@@ -505,6 +519,7 @@ test('MP4 evidence is hashed; bad or denied renditions preserve image completion
     assert.ok([...saves.keys()].at(-1).endsWith('/complete.json'));
     assert.equal(result.evidence.videos.length, outcome === 'valid' ? 1 : 0);
     assert.equal(result.evidence.video_gaps.length, outcome === 'valid' ? 0 : 1);
+    if (outcome.startsWith('sample-')) assert.match(result.evidence.video_gaps[0].reason, /MP4.*sample/i);
     if (outcome === 'valid') assert.equal(result.evidence.videos[0].sha256,
       crypto.createHash('sha256').update(mp4).digest('hex'));
   }

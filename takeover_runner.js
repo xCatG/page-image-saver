@@ -350,6 +350,8 @@
       const run = await read();
       if (!run || run.status !== 'running') return run;
       try {
+        const denial = await io.listingDenial?.(run);
+        if (denial) return interrupt(run, 'paused', denial.reason);
         io.checkReceiver?.(run.mode);
       } catch (error) {
         return interrupt(run, 'paused', String(error?.message || error));
@@ -400,6 +402,8 @@
       if (Number.isFinite(run.nextNavigationAt) && io.now() < run.nextNavigationAt) {
         await io.alarm(run.nextNavigationAt); return run;
       }
+      const lateDenial = await io.listingDenial?.(run);
+      if (lateDenial) return interrupt(run, 'paused', lateDenial.reason);
       const listingUrl = run.listings.queue[0];
       const item = !listingUrl && run.mode !== 'discovery' ? run.products.find(row => row.status === 'pending') : null;
       if (!listingUrl && !item) {
@@ -451,6 +455,8 @@
         diagnostic: error?.diagnostic}; }
       const afterLoad = await read();
       if (afterLoad?.status !== 'running' || afterLoad.generation !== run.generation) return afterLoad;
+      const loadDenial = await io.listingDenial?.(run);
+      if (loadDenial) return interrupt(run, 'paused', loadDenial.reason);
       if (page?.status === 403 || page?.status === 429 || page?.kind === 'challenge' ||
           /\b(403|429|captcha|challenge)\b/i.test(page?.error || '')) {
         return interrupt(run, 'paused', `${page?.error || `challenge or HTTP ${page?.status || 'unknown'}`} at ${url}`);

@@ -2955,7 +2955,7 @@ async function inspectTakeoverPage(config, mode = 'capture', expect = null, chal
     documentId: takeoverDocumentId, products, cards, locale: document.documentElement.lang || null, next, end};
 }
 
-async function advanceCumulativeListing(config, expectedUrl, previousUrl, previousDocumentId) {
+async function advanceCumulativeListing(config, expectedUrl, previousUrl, previousDocumentId, authorize) {
   const helpers = globalThis.PageImageSaverHelpers;
   if (takeoverDocumentId !== previousDocumentId || !helpers.sameDocumentUrl(window.location.href, previousUrl))
     throw new Error('cumulative listing document changed');
@@ -2967,6 +2967,9 @@ async function advanceCumulativeListing(config, expectedUrl, previousUrl, previo
     ? 'main#maincontent button[data-qa="show-more-button"]' : 'collection-load-more button.js-btn-load-more';
   const button = document.querySelector(selector);
   if (!button || button.disabled) throw new Error('cumulative load-more control unavailable');
+  await authorize(); // Recheck the durable host denial immediately before clicking.
+  if (takeoverDocumentId !== previousDocumentId || !helpers.sameDocumentUrl(window.location.href, previousUrl) ||
+      !button.isConnected || button.disabled) throw new Error('cumulative listing document changed before click');
   button.click();
   const deadline = Date.now() + 15000;
   while (Date.now() < deadline) {
@@ -3064,10 +3067,38 @@ function takeoverEvidenceDiagnostic() {
     lang: text(document.documentElement?.lang), ready_state: document.readyState, jsonld};
 }
 
+let listingChallengeWatch = null;
+function watchListingChallenge(config, listingStartedAt) {
+  if (!listingStartedAt || config?.listing?.pagination?.type !== 'cumulative' ||
+      listingChallengeWatch?.startedAt === listingStartedAt) return;
+  listingChallengeWatch?.observer.disconnect();
+  let scheduled = false;
+  const check = () => {
+    scheduled = false;
+    if (listingChallengeWatch?.startedAt !== listingStartedAt) return;
+    const text = `${document.title} ${document.body?.innerText?.slice(0, 2000) || ''}`;
+    const challenge = /verify you are human|unusual traffic|access denied|captcha|bot challenge/i.test(text) ||
+      !!document.querySelector('iframe[src*="captcha"], .g-recaptcha, [data-sitekey]');
+    if (challenge) {
+      observer.disconnect();
+      chrome.runtime.sendMessage({action: 'takeoverListingChallenge', listingStartedAt})
+        .catch(error => console.error('listing challenge report failed', error));
+    } else if (window.location.pathname !== config.listing.pagination.path) observer.disconnect();
+  };
+  const observer = new MutationObserver(() => {
+    if (!scheduled) { scheduled = true; setTimeout(check, 100); }
+  });
+  listingChallengeWatch = {startedAt: listingStartedAt, observer};
+  observer.observe(document.documentElement, {childList: true, subtree: true, characterData: true,
+    attributes: true, attributeFilter: ['src', 'class', 'data-sitekey']});
+  check();
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'takeoverInspect') {
     loadCaptureSiteConfig().then(config => {
       if (!config) throw new Error('site config unavailable');
+      if (message.expect === 'listing') watchListingChallenge(config, message.listingStartedAt);
       return inspectTakeoverPage(config, message.mode, message.expect || null, message.challengeOnly === true);
     }).then(page => sendResponse({success: true, page}))
       .catch(error => {
@@ -3081,7 +3112,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   } else if (message.action === 'takeoverAdvanceListing') {
     loadCaptureSiteConfig().then(config => {
       if (config?.listing?.pagination?.type !== 'cumulative') throw new Error('site has no cumulative listing support');
-      return advanceCumulativeListing(config, message.expectedUrl, message.previousUrl, message.documentId);
+      watchListingChallenge(config, message.listingStartedAt);
+      return advanceCumulativeListing(config, message.expectedUrl, message.previousUrl, message.documentId, async () => {
+        const permission = await chrome.runtime.sendMessage({action: 'takeoverListingClickAllowed',
+          listingStartedAt: message.listingStartedAt, expectedUrl: message.expectedUrl});
+        if (!permission?.success || !permission.allowed)
+          throw new Error(permission?.reason || permission?.error || 'listing click authorization failed');
+      });
     }).then(page => sendResponse({success: true, page}))
       .catch(error => sendResponse({success: false, error: String(error?.message || error)}));
     return true;

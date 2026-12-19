@@ -425,6 +425,36 @@
     }
   }
 
+  function mp4SampleDimensions(bytes, media, width, height) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let description = null;
+    for (const info of mp4Boxes(bytes, media.start, media.end)) {
+      if (info.type !== 'minf') continue;
+      for (const table of mp4Boxes(bytes, info.start, info.end)) {
+        if (table.type !== 'stbl') continue;
+        for (const child of mp4Boxes(bytes, table.start, table.end)) {
+          if (child.type !== 'stsd') continue;
+          if (description) throw new Error('ambiguous MP4 video sample descriptions');
+          description = child;
+        }
+      }
+    }
+    if (!description || description.end - description.start < 8 || view.getUint32(description.start) !== 0)
+      throw new Error('missing or invalid MP4 video sample descriptions');
+    const count = view.getUint32(description.start + 4);
+    let actual = 0;
+    for (const entry of mp4Boxes(bytes, description.start + 8, description.end)) {
+      actual++;
+      if (!/^(?:avc[13]|hvc1|hev1|vp0[89]|av01|mp4v)$/.test(entry.type) || entry.end - entry.start < 78)
+        throw new Error('invalid MP4 visual sample entry');
+      const sampleWidth = view.getUint16(entry.start + 24);
+      const sampleHeight = view.getUint16(entry.start + 26);
+      if (sampleWidth !== width || sampleHeight !== height)
+        throw new Error('MP4 sample dimensions differ from display track dimensions');
+    }
+    if (!count || actual !== count) throw new Error('invalid MP4 sample description count');
+  }
+
   function validateMp4(bytes, rendition) {
     if (!bytes.length || bytes.length > 128 * 1024 * 1024) throw new Error('invalid video byte count');
     const boxes = mp4Boxes(bytes, 0, bytes.length);
@@ -440,19 +470,21 @@
     }
     if (!recognized) throw new Error('invalid MP4 file type brand table');
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    let hasMedia = false, hasVideo = false, matchesRendition = false;
+    let hasMedia = false, hasVideo = false;
     for (const box of boxes) {
       if (box.type === 'mdat' && box.end > box.start) hasMedia = true;
       if (box.type !== 'moov') continue;
       for (const track of mp4Boxes(bytes, box.start, box.end)) {
         if (track.type !== 'trak') continue;
-        let header = null, handler = null;
+        let header = null, handler = null, media = null;
         for (const child of mp4Boxes(bytes, track.start, track.end)) {
           if (child.type === 'tkhd') {
             if (header) throw new Error('invalid MP4 track header');
             header = child;
           }
           if (child.type === 'mdia') {
+            if (media) throw new Error('ambiguous MP4 track media');
+            media = child;
             for (const sub of mp4Boxes(bytes, child.start, child.end)) {
               if (sub.type !== 'hdlr') continue;
               if (handler || sub.end - sub.start < 24) throw new Error('invalid MP4 track handler');
@@ -470,12 +502,13 @@
         const height = view.getUint32(header.end - 4) / 65536;
         if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0 ||
             width > 1920 || height > 1080) throw new Error('MP4 video dimensions exceed 1080p or are invalid');
+        mp4SampleDimensions(bytes, media, width, height);
+        if (rendition && (width !== rendition.width || height !== rendition.height))
+          throw new Error('MP4 track dimensions differ from declared rendition');
         hasVideo = true;
-        matchesRendition ||= width === rendition?.width && height === rendition?.height;
       }
     }
     if (!hasMedia || !hasVideo) throw new Error('MP4 requires nonempty media data and a video track');
-    if (rendition && !matchesRendition) throw new Error('MP4 track dimensions differ from declared rendition');
   }
 
   function nativeVideoUrl(raw, config) {
@@ -1871,29 +1904,37 @@
     const gallery = doc.querySelector('[data-sentry-element="ProductImagesContainer"]');
     if (!gallery || !Array.isArray(group.image) || !group.image.length) fail('missing primary gallery');
     const pattern = /^https:\/\/(?:images\.ctfassets\.net|media\.lingeriestyling\.com)\//;
-    const images = group.image.map(raw => primaryMediaUrl(raw, canonical, pattern));
-    const variantImages = Array.isArray(variant.image) ? variant.image : typeof variant.image === 'string' ? [variant.image] : [];
-    if (!group.name.trim().toLowerCase().endsWith(' ' + variant.color.trim().toLowerCase()) || !variantImages.length ||
-        !variantImages.every(raw => images.includes(primaryMediaUrl(raw, canonical, pattern))))
+    const imageUrl = raw => primaryMediaUrl(raw, canonical, pattern);
+    const mediaKey = raw => {
+      const url = new URL(imageUrl(raw));
+      if (url.hostname === 'images.ctfassets.net')
+        for (const key of ['fit', 'fm', 'q', 'w', 'h']) url.searchParams.delete(key);
+      url.searchParams.sort();
+      return url.href;
+    };
+    const variantMediaKeys = item => (Array.isArray(item.image) ? item.image :
+      typeof item.image === 'string' ? [item.image] : []).map(mediaKey);
+    const images = group.image.map(imageUrl);
+    const imageKeys = new Set(images.map(mediaKey));
+    const selectedKeys = new Set(variantMediaKeys(variant));
+    if (!group.name.trim().toLowerCase().endsWith(' ' + variant.color.trim().toLowerCase()) || !selectedKeys.size ||
+        ![...selectedKeys].every(key => imageKeys.has(key)))
       fail('ProductGroup gallery does not bind the current color variant');
     const rendered = [...gallery.querySelectorAll('img[srcset]:not([alt="Video | Primadonna"])')].map(img => {
       const raw = img.getAttribute('srcset').trim().split(/\s+/)[0];
-      const url = new URL(primaryMediaUrl(raw, canonical, pattern));
-      if (url.hostname === 'images.ctfassets.net')
-        for (const key of ['fit', 'fm', 'q', 'w', 'h']) url.searchParams.delete(key);
-      return url.href;
+      return mediaKey(raw);
     });
     const hero = primaryMediaUrl(doc.querySelector('meta[property="og:image"]')?.content, canonical, pattern);
     const distinctRendered = [...new Set(rendered)];
-    const matches = distinctRendered.filter(url => images.includes(url));
-    if (distinctRendered[0] !== hero || matches.length < Math.min(2, images.length))
+    const matches = distinctRendered.filter(url => imageKeys.has(url));
+    if (distinctRendered[0] !== mediaKey(hero) || matches.length < Math.min(2, imageKeys.size))
       fail('rendered gallery does not match ProductGroup and canonical hero');
-    const otherColors = new Set(group.hasVariant.filter(item => item.productID !== id)
-      .flatMap(item => Array.isArray(item.image) ? item.image : typeof item.image === 'string' ? [item.image] : []));
-    if (distinctRendered.some(url => otherColors.has(url) && !images.includes(url)))
-      fail('rendered gallery contains another variant image');
+    const otherColors = new Set(group.hasVariant.filter(item => item.productID !== id).flatMap(variantMediaKeys));
     const boundImages = [...new Set([hero, ...images])];
-    const unbound = distinctRendered.filter(url => !boundImages.includes(url));
+    const boundKeys = new Set(boundImages.map(mediaKey));
+    if ([...boundKeys, ...distinctRendered].some(key => otherColors.has(key) && !selectedKeys.has(key)))
+      fail('gallery contains another variant image without selected-variant sharing evidence');
+    const unbound = distinctRendered.filter(url => !boundKeys.has(url));
     const videos = [];
     const videoGaps = [];
     for (const node of gallery.querySelectorAll('video[data-video-id], video-js[data-video-id]')) {

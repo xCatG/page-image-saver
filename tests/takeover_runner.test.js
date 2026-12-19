@@ -1359,3 +1359,31 @@ test('Prima Donna aliases bind the full colour ID to canonical completion and re
   assert.equal(summarizeTakeover(r.memory.run).productsCaptured, 1);
   assert.equal(summarizeTakeover(r.memory.run).videoGaps, 1);
 });
+
+test('persisted listing denial pauses before pacing or marking discovery complete', async () => {
+  const r = rig({});
+  await prepare(r);
+  await r.runner().start();
+  r.io.listingDenial = async () => ({reason:'listing HTTP 429 from evidenced API',status:429});
+  await r.runner().tick();
+  assert.equal(r.memory.run.status,'paused');
+  assert.match(r.memory.run.reason,/429/);
+  assert.deepEqual(r.visits,[]);
+});
+
+
+test('a denial arriving after a terminal listing settles cannot be marked complete', async () => {
+  const config = require('../site_config/sarrieri.com.json');
+  const url = 'https://sarrieri.com/en-us/collections/lingerie';
+  const page = {kind:'listing',url,products:['https://sarrieri.com/en-us/products/bra'],next:null,
+    end:{type:'cumulative-grid',current:1,settled:true,terminal:true}};
+  const r=rig({[url]:page});
+  await r.runner().preview(config,page,'discovery');
+  await r.runner().start();await r.runner().tick();
+  assert.equal(r.memory.run.listings.discoveryComplete,true);
+  assert.equal(r.memory.run.status,'running');
+  r.io.listingDenial=async()=>({reason:'listing HTTP 429 from evidenced API',status:429});
+  r.advance(12000);await r.runner().tick();
+  assert.equal(r.memory.run.status,'paused');
+  assert.deepEqual(r.visits,[url]);
+});
