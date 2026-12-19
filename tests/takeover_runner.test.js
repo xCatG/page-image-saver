@@ -1251,13 +1251,13 @@ test('Ewa fixed queues skip a PDP with swim category evidence before capture', a
   assert.deepEqual(run.captureCalls, []);
 });
 
-test('cumulative lingerie discovery requires a loaded consecutive page adding zero URLs', async () => {
+test('cumulative lingerie discovery requires consecutive verified grids and an explicit terminal control', async () => {
   const config = require('../site_config/sarrieri.com.json');
   const base = 'https://sarrieri.com/en-us/collections/lingerie';
   const urls = [base, base + '?page=2', base + '?page=3', base + '?page=4'];
   const products = ['https://sarrieri.com/en-us/products/bra-cream', 'https://sarrieri.com/en-us/products/bra-blue'];
   const listing = (index, count) => ({kind: 'listing', url: urls[index], products: products.slice(0, count),
-    next: urls[index + 1], end: {type: 'no-new-products', current: index + 1}});
+    next: index === 2 ? null : urls[index + 1], end: {type: 'cumulative-grid', current: index + 1, settled: true, terminal: index === 2}});
   const pages = {[urls[0]]: listing(0, 1), [urls[1]]: listing(1, 2), [urls[2]]: listing(2, 2)};
   const r = rig(pages);
   await r.runner().preview(config, pages[urls[0]], 'discovery');
@@ -1267,12 +1267,77 @@ test('cumulative lingerie discovery requires a loaded consecutive page adding ze
   assert.equal(report.status, 'complete');
   assert.deepEqual(r.visits, urls.slice(0,3));
   assert.deepEqual(report.totals, {listing_pages: 3, product_urls: 2});
-  assert.deepEqual(report.listings[2].end_check, {observed: {type: 'no-new-products', current: 3,
-    new_products: 0, product_count: 2}, passed: true});
+  assert.deepEqual(report.listings[2].end_check, {observed: {type: 'cumulative-grid', current: 3,
+    settled: true, terminal: true, new_products: 0, product_count: 2}, passed: true});
   const mid = rig(pages);
   await mid.runner().preview(config, pages[urls[1]], 'discovery');
   await mid.runner().start(); await mid.runner().tick();
   assert.equal(mid.memory.run.status, 'discovery_incomplete');
+});
+
+test('stale, partial, and failed intermediate grids cannot finish cumulative discovery', async () => {
+  const config = require('../site_config/sarrieri.com.json');
+  const start = 'https://sarrieri.com/en-us/collections/lingerie';
+  const next = start + '?page=2';
+  const products = ['https://sarrieri.com/en-us/products/cream', 'https://sarrieri.com/en-us/products/blue'];
+  const first = {kind:'listing',url:start,products,next,end:{type:'cumulative-grid',current:1,settled:true,terminal:false}};
+  for (const second of [
+    {kind:'listing',url:next,products,end:{type:'cumulative-grid',current:2,settled:false,terminal:false}},
+    {kind:'listing',url:next,products:[products[1]],end:{type:'cumulative-grid',current:2,settled:true,terminal:true}},
+    {status:500,error:'failed intermediate grid'}
+  ]) {
+    const r = rig({[start]:first,[next]:second});
+    await r.runner().preview(config,first,'discovery');
+    await r.runner().start();
+    for(let i=0;i<3;i++){await r.runner().tick();r.advance(12000);}
+    assert.equal(r.memory.run.status,'discovery_incomplete');
+    assert.equal(r.memory.run.listings.discoveryComplete,false);
+  }
+});
+
+function sarrieriVideoQueue(urls) {
+  const source = discoverySource(urls);
+  source.report.site = 'sarrieri.com';
+  source.report.listings[0].url = source.report.listings[0].final_url = 'https://sarrieri.com/en-us/collections/lingerie';
+  return source;
+}
+
+test('Downloads video 403 pauses before visiting another product', async () => {
+  const config = require('../site_config/sarrieri.com.json');
+  const urls = ['https://sarrieri.com/en-us/products/bra-cream','https://sarrieri.com/en-us/products/bra-blue'];
+  const pages = Object.fromEntries(urls.map(url=>[url,{kind:'product',url,product:{name:'Bra',color:'Cream'}}]));
+  const gaps = [{reason:'video HTTP 403',host_denial:true}];
+  for (const result of [
+    {storage:'downloads',status:'published',record:{evidence:{video_gaps:gaps}}},
+    {storage:'receiver',status:'incomplete',hostDenial:true,record:{evidence:{video_gaps:gaps}}}
+  ]) {
+    const r = rig(pages,{[urls[0]]:result},{verifyResult:{storage:'receiver',status:'missing'}});
+    await r.runner().importDiscovery(config,[sarrieriVideoQueue(urls)]);
+    await r.runner().start();
+    for(let i=0;i<3;i++){await r.runner().tick();r.advance(12000);}
+    assert.equal(r.memory.run.status,'paused');
+    assert.deepEqual(r.visits,[urls[0]]);
+    assert.equal(r.memory.run.products[0].hostDenial,true);
+    assert.equal(summarizeTakeover(r.memory.run).videoGaps,1);
+  }
+});
+
+test('video coverage distinguishes legacy skips, verified empty media, and recorded gaps', async () => {
+  const config = require('../site_config/sarrieri.com.json');
+  const url = 'https://sarrieri.com/en-us/products/bra-cream';
+  for (const [reply,unknown,gaps,status] of [
+    [{storage:'receiver',status:'already'},1,0,'finished_with_gaps'],
+    [{storage:'receiver',status:'already',videos:[],videoGaps:[]},0,0,'complete'],
+    [{storage:'receiver',status:'already',videos:[],videoGaps:[{reason:'missing rendition'}]},0,1,'finished_with_gaps']
+  ]) {
+    const r = rig({}, {}, {verifyResult:reply});
+    await r.runner().importDiscovery(config,[sarrieriVideoQueue([url])]);
+    await r.runner().start();await r.runner().tick();r.advance(12000);await r.runner().tick();
+    assert.equal(r.memory.run.status,status);
+    assert.equal(summarizeTakeover(r.memory.run).videoCoverageUnknown,unknown);
+    assert.equal(summarizeTakeover(r.memory.run).videoGaps,gaps);
+    assert.deepEqual(r.visits,[]);
+  }
 });
 
 test('Prima Donna aliases bind the full colour ID to canonical completion and report video gaps', async () => {

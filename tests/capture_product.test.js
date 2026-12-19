@@ -475,24 +475,25 @@ test('v1 export keeps scope metadata outside the completion product and evidence
 
 test('MP4 evidence is hashed; bad or denied renditions preserve image completion and record gaps', async () => {
   const video = {source_url:'https://shop.example.test/cdn/shop/videos/video.mp4',
-    rendition:{format:'mp4',height:1080,width:606}};
-  const box = (type, body) => {
-    const length = Buffer.alloc(4); length.writeUInt32BE(8 + body.length);
-    return Buffer.concat([length, Buffer.from(type), body]);
-  };
-  const mp4 = Buffer.concat([box('ftyp', Buffer.from('isom0000')), box('moov', Buffer.alloc(0)),
-    box('mdat', Buffer.from('video'))]);
+    rendition:{format:'mp4',height:32,width:32}};
+  const mp4 = fs.readFileSync(path.join(__dirname, 'fixtures/native-video-32x32.mp4'));
   const imageUrl = 'https://shop.example.test/image.png';
   const payload = {identity:helpers.captureIdentity('https://shop.example.test/bra', 'url', 'Black'),
     product:{name:'Bra'}, captured_at:'2026-12-18T00:00:00Z',scope:{decision:'review',reason:'fixture'},
     html:'<html></html>',jsonld:[],images:[{original_url:imageUrl,fetched_url:imageUrl}],videos:[video]};
-  for (const outcome of ['valid','invalid','denied','upload']) {
+  for (const outcome of ['valid','invalid','denied','upload','empty','oversized']) {
     const saves = new Map();
     const result = await helpers.exportProductCapture(payload,{
       attemptId:'0123456789abcdef',
       fetchImage:async()=>({bytes:Uint8Array.from([137,80,78,71,13,10,26,10])}),
       fetchVideo:async()=>{
         if (outcome === 'denied') throw new Error('video HTTP 403');
+        if (outcome === 'empty') return {bytes: Buffer.from('00000010667479706162636465666768000000086d6f6f76000000086d646174', 'hex')};
+        if (outcome === 'oversized') {
+          const copy = Buffer.from(mp4); const offset = copy.indexOf('tkhd') - 4;
+          copy.writeUInt32BE(2160 * 65536, offset + copy.readUInt32BE(offset) - 4);
+          return {bytes: copy};
+        }
         return {bytes:outcome === 'valid' || outcome === 'upload' ? mp4 : Buffer.from('<html>')};
       },
       saveBytes:async(path, bytes)=>{
@@ -507,4 +508,31 @@ test('MP4 evidence is hashed; bad or denied renditions preserve image completion
     if (outcome === 'valid') assert.equal(result.evidence.videos[0].sha256,
       crypto.createHash('sha256').update(mp4).digest('hex'));
   }
+});
+
+test('native video fetch boundary requests only allowlisted first-party MP4 and refuses redirects', async () => {
+  const config = require('../site_config/sarrieri.com.json');
+  const valid = 'https://sarrieri.com/cdn/shop/videos/c/vp/fixture/video.mp4?v=0';
+  const calls=[];
+  const mp4 = fs.readFileSync(path.join(__dirname,'fixtures/native-video-32x32.mp4'));
+  const fetcher=async(url,options)=>{
+    calls.push(url);
+    assert.equal(options.redirect,'error');
+    assert.equal(options.credentials,'include');
+    return new Response(mp4);
+  };
+  for(const url of [
+    'https://sarrieri.com/cdn/shop/videos/video.m3u8',
+    'https://sarrieri.com/cdn/shop/files/image.mp4',
+    'https://evil.test/cdn/shop/videos/video.mp4',
+    'https://players.brightcove.net/video.mp4',
+    'https://sarrieri.com.evil.test/cdn/shop/videos/video.mp4'
+  ]) await assert.rejects(helpers.fetchNativeVideo(url,config,fetcher),/allowlist/);
+  await assert.rejects(helpers.fetchNativeVideo(valid,require('../site_config/www.primadonna.com.json'),fetcher),/allowlist/);
+  await helpers.fetchNativeVideo(valid,config,fetcher);
+  await assert.rejects(helpers.fetchNativeVideo(valid,config,async(url,options)=>{
+    calls.push(url);assert.equal(options.redirect,'error');
+    return new Response('',{status:302,headers:{location:'https://evil.test/video.mp4'}});
+  }),/HTTP 302/);
+  assert.deepEqual(calls,[valid,valid]);
 });

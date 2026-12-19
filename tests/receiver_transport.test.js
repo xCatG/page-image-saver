@@ -281,3 +281,45 @@ test('malformed receiver URL has a named step and value, without disclosing its 
     {...settings, url: '192.168.1.100:8765', token: 'do-not-log-me'}, {}), error =>
     /receiver URL/.test(error.message) && /192\.168\.1\.100:8765/.test(error.message) && !error.message.includes('do-not-log-me'));
 });
+
+test('receiver completion transport failure after video denial never reacquires storefront bytes', async () => {
+  let videos = 0, images = 0, downloads = 0;
+  const videoPayload = {...payload,videos:[{source_url:'https://sarrieri.com/cdn/shop/videos/a.mp4',
+    rendition:{format:'mp4',height:1080,width:606}}]};
+  const result = await captureWithReceiver(videoPayload,settings,{
+    fetch:async(url,options)=>{
+      if(url.endsWith('/already'))return ok({complete:false});
+      if(url.endsWith('/evidence'))return ok({sha256:options.headers['X-Content-SHA256'],bytes:options.body.byteLength,status:'stored'},201);
+      throw new TypeError('completion transport down');
+    },
+    fetchImage:async()=>{images++;return {bytes:new Uint8Array([137,80,78,71,13,10,26,10])};},
+    fetchVideo:async()=>{videos++;throw new Error('video HTTP 403');},
+    download:async()=>{downloads++;throw new Error('must not reacquire');},
+    delay:async()=>{}
+  });
+  assert.equal(result.hostDenial,true);
+  assert.equal(result.status,'incomplete');
+  assert.equal(result.record.evidence.images.length,1);
+  assert.equal(result.record.evidence.video_gaps[0].host_denial,true);
+  assert.deepEqual([images,videos,downloads],[1,1,0]);
+});
+
+test('legacy already response preserves unknown coverage and current known gaps', async () => {
+  const gaps = [{provider:'brightcove',reason:'no native rendition'}];
+  for (const already of [
+    {complete:true,captured_at:payload.captured_at},
+    {complete:true,captured_at:payload.captured_at,videos:[],video_gaps:[]}
+  ]) {
+    const result = await captureWithReceiver({...payload,videos:[],videoGaps:gaps},settings,{
+      fetch:async()=>ok(already),fetchVideo:async()=>{throw new Error('must not fetch');},delay:async()=>{}
+    });
+    if (already.videos) {
+      assert.deepEqual(result.videos,[]);
+      assert.deepEqual(result.videoGaps,[]);
+      assert.equal(result.videoCoverage,undefined);
+    } else {
+      assert.equal(result.videoCoverage,'unknown');
+      assert.deepEqual(result.videoGaps,gaps);
+    }
+  }
+});

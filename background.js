@@ -162,6 +162,36 @@ const takeoverIo = {
   load: async (url, options = {}) => {
     const old = await chromeCallback(callback => chrome.storage.local.get('catalogTakeoverTabId', callback));
     let tab = null;
+    const activeRun = await takeoverIo.read();
+    const previous = activeRun?.listings?.visited?.at(-1);
+    if (options.expect === 'listing' && activeRun?.config?.listing?.pagination?.type === 'cumulative' &&
+        previous?.documentId && previous.next_url === url && Number.isInteger(old.catalogTakeoverTabId)) {
+      const existing = await chromeCallback(callback => chrome.tabs.get(old.catalogTakeoverTabId, callback)).catch(() => null);
+      if (existing && !existing.pendingUrl && takeoverSameUrl(existing.url, previous.url)) {
+        let denied = null;
+        const observe = details => {
+          if (details.tabId !== existing.id || ![403, 429].includes(details.statusCode)) return;
+          const host = new URL(details.url).hostname;
+          if (host === activeRun.domain || activeRun.domain === 'www.primadonna.com' &&
+              /(?:^|\.)(?:algolia\.net|algolianet\.com)$/.test(host)) denied = details.statusCode;
+        };
+        const requests = chrome.webRequest.onHeadersReceived;
+        requests?.addListener(observe, {urls: ['<all_urls>'], types: ['xmlhttprequest']});
+        try {
+          const reply = await takeoverMessage(existing.id, {action: 'takeoverAdvanceListing',
+            expectedUrl: url, previousUrl: previous.url, documentId: previous.documentId});
+          return denied ? {status: denied} : {...reply.page, tabId: existing.id, status: 200};
+        } catch (error) {
+          if (denied) return {status: denied};
+          throw error;
+        } finally { requests?.removeListener(observe); }
+      }
+      // A worker restart after a successful click may already be on the queued page.
+      if (existing && !existing.pendingUrl && takeoverSameUrl(existing.url, url)) {
+        const reply = await takeoverMessage(existing.id, {action: 'takeoverInspect', mode: activeRun.mode, expect: 'listing'});
+        return {...reply.page, tabId: existing.id, status: 200};
+      }
+    }
     if (Number.isInteger(old.catalogTakeoverTabId)) {
       try {
         const existing = await chromeCallback(callback => chrome.tabs.get(old.catalogTakeoverTabId, callback));
@@ -431,27 +461,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       fetched_url: response.url};
   };
   const fetchVideo = async url => {
-    await assertCaptureAuthority();
-    const response = await fetch(url, {credentials: 'include', redirect: 'error', signal: AbortSignal.timeout(60000)});
-    if (!response.ok) throw new Error(`video HTTP ${response.status}: ${url}`);
-    if (Number(response.headers.get('content-length')) > 128 * 1024 * 1024) throw new Error('video exceeds byte limit');
-    const reader = response.body.getReader();
-    const chunks = [];
-    let size = 0;
-    try {
-      while (true) {
-        const {done, value} = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > 128 * 1024 * 1024) throw new Error('video exceeds byte limit');
-        chunks.push(value);
-      }
-    } finally { await reader.cancel(); }
-    const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
-    const prefix = new TextDecoder().decode(bytes.subarray(0, 8192)).trimStart();
-    if (prefix.startsWith('<') && /captcha|access denied|challenge-platform|verify you are human/i.test(prefix))
-      throw new Error('video challenge response');
-    return {bytes};
+    const run = await assertCaptureAuthority();
+    return helpers.fetchNativeVideo(url, run?.config);
   };
   const download = async () => {
     await assertCaptureAuthority();
@@ -492,7 +503,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         },
         fetchImage, fetchVideo, download
       })
-      : download().then(record => ({storage: 'downloads', status: 'published', record}));
+      : download().then(record => ({storage: 'downloads', status: 'published', record,
+        ...(helpers.videoHostDenied({record}) ? {hostDenial: true} : {})})).catch(error => {
+          if (!error.hostDenial) throw error;
+          return {storage: 'downloads', status: 'incomplete', hostDenial: true,
+            reason: 'video host denial; Downloads completion failed', record: error.record, bundle: error.bundle};
+        });
   })();
   save.then(result => sendResponse({success: true, ...result}))
     .catch(error => sendResponse({success: false, error: String(error?.message || error)}));

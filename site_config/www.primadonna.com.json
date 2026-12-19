@@ -6,7 +6,7 @@
   "currency": "USD",
   "colorVariantStrategy": "separate-url",
   "listing": {
-    "productLinkSelector": "a[data-qa=\"product-card-link\"][country=\"US\"][href*=\"/en-us/p/\"]",
+    "productLinkSelector": "main#maincontent a[data-qa=\"product-card-link\"][country=\"US\"][href*=\"/en-us/p/\"]",
     "inspector": "cumulative-listing",
     "pagination": {
       "type": "cumulative",
@@ -14,7 +14,7 @@
       "parameter": "prod_pd-us_en-us[page]"
     },
     "endCheck": {
-      "type": "no-new-products"
+      "type": "cumulative-grid"
     }
   },
   "product": {

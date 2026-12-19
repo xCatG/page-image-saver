@@ -58,8 +58,20 @@ class SavedPages(unittest.TestCase):
                 self.assertTrue(all(not urlsplit(url).query for url in result["products"]))
                 param = config["listing"]["pagination"]["parameter"]
                 current = int(parse_qs(urlsplit(row["url"]).query).get(param, ["1"])[0])
-                self.assertEqual(result["end"], {"type": "no-new-products", "current": current})
-                self.assertEqual(parse_qs(urlsplit(result["next"]).query)[param], [str(current + 1)])
+                self.assertEqual(result["end"]["type"], "cumulative-grid")
+                self.assertEqual(result["end"]["current"], current)
+                if row["file"] == "primadonna-listing-20.html":
+                    self.assertFalse(result["end"]["settled"])
+                    self.assertEqual(result["end"]["total"], 694)
+                    self.assertEqual(result["end"]["batches"], 18)
+                    self.assertIsNone(result["next"])
+                elif row["file"] == "sarrieri-listing-8.html":
+                    self.assertTrue(result["end"]["settled"])
+                    self.assertTrue(result["end"]["terminal"])
+                    self.assertIsNone(result["next"])
+                else:
+                    self.assertTrue(result["end"]["settled"])
+                    self.assertEqual(parse_qs(urlsplit(result["next"]).query)[param], [str(current + 1)])
 
     def test_every_pdp_identity_gallery_and_native_video(self):
         for row in ROWS:
@@ -73,7 +85,7 @@ class SavedPages(unittest.TestCase):
                 self.assertTrue(result["product"]["color"])
                 media = page.evaluate("""config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver]
                     .productVideos(document, location.href, config, captureJsonLd)""", config)
-                self.assertEqual(len(media["images"]), row.get("count", 9 if row["id"] == "0161811ZWA" else 13))
+                self.assertEqual(len(media["images"]), row.get("count", 8 if row["id"] == "0161811ZWA" else 12))
                 expected_video = "royal-jewel" in row["file"] or "villa-deste-balconette" in row["file"]
                 self.assertEqual(len(media["videos"]), int(expected_video))
                 if expected_video:
@@ -96,6 +108,150 @@ class SavedPages(unittest.TestCase):
                 self.assertEqual(result["product"]["product_id"], row["product_id"])
                 images = page.evaluate("config => captureGallery(config, 'site')", config)
                 self.assertEqual(images, row["images"])
+
+    def test_stale_and_partial_listing_grids_do_not_settle(self):
+        for name in ("primadonna-listing-1.html", "sarrieri-listing-4.html"):
+            row = next(r for r in ROWS if r["file"] == name)
+            with self.subTest(name=name):
+                page, config = self.open(row)
+                page.evaluate("""config => {
+                  const url = new URL(location.href);
+                  const param = config.listing.pagination.parameter;
+                  url.searchParams.set(param, String(Number(url.searchParams.get(param) || 1) + 1));
+                  history.replaceState({}, '', url);
+                }""", config)
+                proof = page.evaluate("config => PageImageSaverHelpers.siteHooks[config.listing.inspector].inspectListing(document, location.href, config)", config)
+                self.assertFalse(proof["end"]["settled"])
+                self.assertIsNone(proof["next"])
+                # Restore URL but remove a legitimate card. Counts must no longer reconcile.
+                page.evaluate("""({config, url}) => {
+                    history.replaceState({}, '', url);
+                    document.querySelector(config.listing.productLinkSelector).remove();
+                }""", {"config": config, "url": row["url"]})
+                proof = page.evaluate("config => PageImageSaverHelpers.siteHooks[config.listing.inspector].inspectListing(document, location.href, config)", config)
+                self.assertFalse(proof["end"]["settled"])
+
+    def test_sarrieri_load_more_advances_existing_cumulative_grid(self):
+        row = next(r for r in ROWS if r["file"] == "sarrieri-listing-4.html")
+        page, config = self.open(row)
+        p8 = (FIXTURES / "sarrieri-listing-8.html").read_text()
+        page.evaluate("""({config, p8}) => {
+            const source = new DOMParser().parseFromString(p8, 'text/html');
+            const nextCards = Array.from(source.querySelectorAll(config.listing.productLinkSelector)).slice(144,180);
+            const button = document.querySelector('collection-load-more button.js-btn-load-more');
+            button.addEventListener('click', () => {
+                button.disabled = true;
+                setTimeout(() => {
+                    for (const card of nextCards) document.querySelector('#product-grid').append(card);
+                    history.replaceState({}, '', button.dataset.href);
+                    button.dataset.href = '/en-us/collections/lingerie?page=6';
+                    button.disabled = false;
+                }, 100);
+            });
+        }""", {"config":config,"p8":p8})
+        result = page.evaluate("""({config, previous}) => advanceCumulativeListing(
+            config, 'https://sarrieri.com/en-us/collections/lingerie?page=5', previous, 'fixture')""",
+            {"config":config,"previous":row["url"]})
+        self.assertTrue(result["end"]["settled"])
+        self.assertEqual(len(result["products"]),180)
+        self.assertEqual(result["end"]["current"],5)
+        self.assertEqual(result["next"],"https://sarrieri.com/en-us/collections/lingerie?page=6")
+
+    def test_prima_donna_mixed_gallery_is_rejected_or_unbound(self):
+        row = next(r for r in ROWS if r.get("id") == "0141886ZWA")
+        page, config = self.open(row)
+        result = page.evaluate("""config => {
+          const gallery = document.querySelector('[data-sentry-element="ProductImagesContainer"]');
+          const extra = document.createElement('img');
+          extra.setAttribute('srcset', 'https://images.ctfassets.net/other/blue.jpg');
+          gallery.append(extra);
+          return PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd);
+        }""", config)
+        self.assertNotIn("https://images.ctfassets.net/other/blue.jpg", result["images"])
+        self.assertIn("https://images.ctfassets.net/other/blue.jpg", result["microdata"]["unbound_rendered_images"])
+        # Exact review reproduction: retain only one shared group URL and unrelated image.
+        page.evaluate("""() => {
+          const gallery = document.querySelector('[data-sentry-element="ProductImagesContainer"]');
+          const group = captureJsonLd()[0];
+          gallery.replaceChildren();
+          for (const url of [group.image[0], 'https://images.ctfassets.net/other/blue.jpg']) {
+            const img = document.createElement('img'); img.setAttribute('srcset', url); gallery.append(img);
+          }
+        }""")
+        with self.assertRaisesRegex(Exception, "rendered gallery does not match"):
+            page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
+
+    def test_prima_donna_stale_selected_color_and_group_gallery_are_rejected(self):
+        row = next(r for r in ROWS if r.get("id") == "0141886ZWA")
+        page, config = self.open(row)
+        page.evaluate("document.querySelector('[data-qa=style-color]').textContent = 'blue'")
+        with self.assertRaisesRegex(Exception, "selected color differs"):
+            page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
+        page, config = self.open(row)
+        page.evaluate("""() => {
+            const script = document.querySelector('script[type="application/ld+json"]');
+            const data = JSON.parse(script.textContent);
+            data.name = 'FIRST NIGHT blue';
+            script.textContent = JSON.stringify(data);
+        }""")
+        with self.assertRaisesRegex(Exception, "ProductGroup gallery does not bind"):
+            page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
+
+    def test_sarrieri_stale_gallery_and_color_are_rejected(self):
+        row = next(r for r in ROWS if "royal-jewel" in r["file"])
+        page, config = self.open(row)
+        page.evaluate("""() => {
+          const img = document.querySelector('product-media .swiper-slide[data-media-type=image] img');
+          img.setAttribute('src', 'https://sarrieri.com/cdn/shop/files/other-blue.jpg');
+        }""")
+        with self.assertRaisesRegex(Exception, "rendered media URL differs"):
+            page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
+        page, config = self.open(row)
+        page.evaluate("document.querySelector('input[name=\"options[Color]\"]:checked').value = 'Blue'")
+        with self.assertRaisesRegex(Exception, "selected color differs"):
+            page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
+
+    def test_malformed_video_sources_preserve_primary_images(self):
+        row = next(r for r in ROWS if "royal-jewel" in r["file"])
+        for mode in ("object", "missing", "mixed", "null"):
+            with self.subTest(mode=mode):
+                page, config = self.open(row)
+                result = page.evaluate(r"""({config, mode}) => {
+                  const script = document.querySelector('#back-in-stock-helper');
+                  const product = JSON.parse(script.textContent.match(/_BISConfig\.product\s*=\s*(\{[^\n]*\})\s*;/)[1]);
+                  const video = product.media.find(m => m.media_type === 'video');
+                  if (mode === 'missing') delete video.sources;
+                  else if (mode === 'object') video.sources = {bad: 'shape'};
+                  else if (mode === 'null') product.media.push(null);
+                  else product.media.push({id: 123, media_type: 'video', sources: {bad: 'shape'}});
+                  script.textContent = '_BISConfig.product = ' + JSON.stringify(product) + ';';
+                  return PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd);
+                }""", {"config":config, "mode":mode})
+                self.assertEqual(len(result["images"]), row["count"])
+                self.assertEqual(len(result["videoGaps"]), 1)
+                self.assertEqual(len(result["videos"]), int(mode in ("mixed", "null")))
+                inspected = page.evaluate("config => inspectTakeoverPage(config, 'capture', 'product')", config)
+                self.assertEqual(inspected["imageCount"], row["count"])
+
+    def test_native_video_allowlist_and_redirect_are_intercepted(self):
+        row = next(r for r in ROWS if "royal-jewel" in r["file"])
+        page, config = self.open(row)
+        native = "https://sarrieri.com/cdn/shop/videos/c/vp/fixture/video.mp4"
+        external = "https://players.brightcove.net/fixture/video.mp4"
+        playlist = "https://sarrieri.com/cdn/shop/videos/c/vp/fixture/video.m3u8"
+        requests = []
+        def route_video(route):
+            requests.append(route.request.url)
+            if route.request.url == native:
+                route.fulfill(status=302, headers={"Location": external})
+            else:
+                route.abort()
+        page.context.route("**/*.mp4", route_video)
+        page.context.route("**/*.m3u8", route_video)
+        for url in (external, playlist, native):
+            with self.assertRaises(Exception):
+                page.evaluate("({config, url}) => PageImageSaverHelpers.fetchNativeVideo(url, config)", {"config":config,"url":url})
+        self.assertEqual(requests, [native])
 
     def test_wrong_colour_alias_fails_closed(self):
         row = next(row for row in ROWS if row.get("id") == "0161811ZWA")

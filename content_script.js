@@ -2838,7 +2838,15 @@ async function inspectTakeoverPage(config, mode = 'capture', expect = null, chal
     throw new Error('Discovery needs saved listing evidence for pagination and totals');
   const inspectListing = globalThis.PageImageSaverHelpers.siteHooks?.[config.listing?.inspector]?.inspectListing;
   if (inspectListing) {
-    const listing = inspectListing(document, window.location.href, config);
+    let listing = inspectListing(document, window.location.href, config);
+    if (config.listing.pagination?.type === 'cumulative') {
+      const deadline = Date.now() + 5000;
+      while (!listing.end?.settled && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 200));
+        if (challenged()) return {kind: 'challenge', url: window.location.href};
+        listing = inspectListing(document, window.location.href, config);
+      }
+    }
     return {kind: 'listing', url: window.location.href, documentId: takeoverDocumentId,
       locale: document.documentElement.lang || null, ...listing};
   }
@@ -2947,6 +2955,33 @@ async function inspectTakeoverPage(config, mode = 'capture', expect = null, chal
     documentId: takeoverDocumentId, products, cards, locale: document.documentElement.lang || null, next, end};
 }
 
+async function advanceCumulativeListing(config, expectedUrl, previousUrl, previousDocumentId) {
+  const helpers = globalThis.PageImageSaverHelpers;
+  if (takeoverDocumentId !== previousDocumentId || !helpers.sameDocumentUrl(window.location.href, previousUrl))
+    throw new Error('cumulative listing document changed');
+  const current = await inspectTakeoverPage(config, 'discovery', 'listing');
+  if (current.kind === 'challenge') return current;
+  if (!current.end?.settled || current.end.terminal || !helpers.sameDocumentUrl(current.next, expectedUrl))
+    throw new Error('previous cumulative listing is not ready to advance');
+  const selector = config.domain === 'www.primadonna.com'
+    ? 'main#maincontent button[data-qa="show-more-button"]' : 'collection-load-more button.js-btn-load-more';
+  const button = document.querySelector(selector);
+  if (!button || button.disabled) throw new Error('cumulative load-more control unavailable');
+  button.click();
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 200));
+    if (/verify you are human|access denied|captcha|bot challenge/i.test(document.title + ' ' + document.body?.innerText?.slice(0, 2000)))
+      return {kind: 'challenge', url: window.location.href};
+    if (!helpers.sameDocumentUrl(window.location.href, expectedUrl)) continue;
+    const listing = helpers.siteHooks[config.listing.inspector].inspectListing(document, window.location.href, config);
+    if (listing.end?.settled)
+      return {kind: 'listing', url: window.location.href, documentId: takeoverDocumentId,
+        locale: document.documentElement.lang || null, ...listing};
+  }
+  throw new Error('cumulative load-more did not settle for requested page');
+}
+
 // A site must be explicitly enabled in the panel, and must have a product
 // selector config. Unknown sites remain a manual, user-selected workflow.
 setTimeout(async () => {
@@ -3042,6 +3077,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({success: false, error: String(error?.message || error),
           errorCode: invalid ? error.code : undefined, diagnostic});
       });
+    return true;
+  } else if (message.action === 'takeoverAdvanceListing') {
+    loadCaptureSiteConfig().then(config => {
+      if (config?.listing?.pagination?.type !== 'cumulative') throw new Error('site has no cumulative listing support');
+      return advanceCumulativeListing(config, message.expectedUrl, message.previousUrl, message.documentId);
+    }).then(page => sendResponse({success: true, page}))
+      .catch(error => sendResponse({success: false, error: String(error?.message || error)}));
     return true;
   } else if (message.action === 'takeoverDocumentCheck') {
     sendResponse({success: true, documentId: takeoverDocumentId, url: window.location.href});
