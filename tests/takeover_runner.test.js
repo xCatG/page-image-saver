@@ -1322,7 +1322,7 @@ test('Downloads video 403 pauses before visiting another product', async () => {
   }
 });
 
-test('native video challenge headers stop acquisition before reading bytes and pause the runner', async () => {
+test('native video challenge headers and redirects stop acquisition before reading bytes and pause the runner', async t => {
   const helpers = require('../extension_helpers.js');
   const config = require('../site_config/sarrieri.com.json');
   const urls = ['https://sarrieri.com/en-us/products/bra-cream','https://sarrieri.com/en-us/products/bra-blue'];
@@ -1332,55 +1332,85 @@ test('native video challenge headers stop acquisition before reading bytes and p
     rendition: {format:'mp4',width:32,height:32}
   }));
   const imageUrl = 'https://sarrieri.com/cdn/shop/files/cream.png';
-  for (const [status,headers] of [
-    [200,{'cf-mitigated':'challenge','content-type':'text/html'}],
-    [200,{'cf-mitigated':'challenge','content-type':'video/mp4'}],
-    [302,{'location':'/cdn-cgi/challenge-platform/fixture'}],
-    [200,{'content-type':'text/html; charset=utf-8'}]
+  for (const [mode,status,headers] of [
+    ['challenge HTML',200,{'cf-mitigated':'challenge','content-type':'text/html'}],
+    ['challenge MP4',200,{'cf-mitigated':'challenge','content-type':'video/mp4'}],
+    ['challenge Location',200,{'location':'/cdn-cgi/challenge-platform/fixture'}],
+    ['unexpected HTML',200,{'content-type':'text/html; charset=utf-8'}],
+    ['redirect response',307,{'location':'https://example.test/other.mp4'}],
+    ['opaque redirect',0,{}],
+    ['manual Fetch redirect',302,{'location':'/cdn-cgi/challenge-platform/fixture','cf-mitigated':'challenge'}],
+    ['rejected Fetch redirect',302,{'location':'/cdn-cgi/challenge-platform/fixture','cf-mitigated':'challenge'}]
   ]) {
-    const r = rig(pages,{}, {verifyResult:{storage:'receiver',status:'missing'}});
-    const fetches = [], saved = new Map();
-    let bodyReads = 0, hostDenial = false, record;
-    r.io.capture = async (url,scope) => {
-      const identity = helpers.captureIdentity(url,'url','Cream');
-      record = await helpers.exportProductCapture({
-        identity, product:{name:'Bra'}, scope, captured_at:'2026-12-18T00:00:00Z',
-        html:'<html></html>',jsonld:[],images:[{original_url:imageUrl,fetched_url:imageUrl}],videos
-      }, {
-        attemptId:'0123456789abcdef',
-        fetchImage:async () => ({bytes:Uint8Array.from([137,80,78,71,13,10,26,10])}),
-        fetchVideo: url => helpers.fetchNativeVideo(url,config,async requestedUrl => {
-          fetches.push(requestedUrl);
-          const response = new Response('<title>Just a moment...</title>',{status,headers});
-          const getReader = response.body.getReader.bind(response.body);
-          response.body.getReader = () => { bodyReads++; return getReader(); };
-          return response;
-        }),
-        onVideoDenial:() => { hostDenial = true; },
-        saveBytes:async (path,bytes) => saved.set(path,bytes)
-      });
-      return {storage:'receiver',status:'published',identity,hostDenial,
-        videos:record.evidence.videos,videoGaps:record.evidence.video_gaps};
-    };
-    await r.runner().importDiscovery(config,[sarrieriVideoQueue(urls)]);
-    await r.runner().start();
-    for (let i=0;i<3;i++) { await r.runner().tick(); r.advance(12000); }
-    assert.deepEqual(fetches,[videos[0].source_url]);
-    assert.equal(bodyReads,0);
-    assert.equal(record.evidence.images.length,1);
-    assert.equal(record.evidence.images[0].original_url,imageUrl);
-    assert.ok([...saved.keys()].some(path => path.endsWith('/images/0.png')));
-    assert.ok([...saved.keys()].at(-1).endsWith('/complete.json'));
-    assert.deepEqual(record.evidence.videos,[]);
-    assert.equal(record.evidence.video_gaps.length,2);
-    assert.match(record.evidence.video_gaps[0].reason,/challenge/);
-    assert.equal(record.evidence.video_gaps[0].host_denial,true);
-    assert.match(record.evidence.video_gaps[1].reason,/paused after denial/);
-    assert.equal(hostDenial,true);
-    assert.equal(r.memory.run.status,'paused');
-    assert.equal(r.memory.run.products[0].hostDenial,true);
-    assert.equal(r.memory.run.products[0].status,'captured');
-    assert.deepEqual(r.visits,[urls[0]]);
+    await t.test(mode, async () => {
+      const r = rig(pages,{}, {verifyResult:{storage:'receiver',status:'missing'}});
+      const fetches = [], transportSteps = [], saved = new Map();
+      let bodyReads = 0, hostDenial = false, record;
+      const nativeFetch = mode === 'manual Fetch redirect' || mode === 'rejected Fetch redirect';
+      const dispatcher = {
+        dispatch(options, handler) {
+          // Deliver HTTP metadata directly to Node Fetch without opening a socket.
+          transportSteps.push(options.path);
+          assert.equal(options.origin,'https://sarrieri.com');
+          assert.equal(options.path,new URL(videos[0].source_url).pathname);
+          handler.onConnect(() => {});
+          handler.onHeaders(status,Object.entries(headers).flatMap(pair => pair.map(value => Buffer.from(value))),
+            () => {},'Found');
+          handler.onComplete([]);
+          return true;
+        }
+      };
+      r.io.capture = async (url,scope) => {
+        const identity = helpers.captureIdentity(url,'url','Cream');
+        record = await helpers.exportProductCapture({
+          identity, product:{name:'Bra'}, scope, captured_at:'2026-12-18T00:00:00Z',
+          html:'<html></html>',jsonld:[],images:[{original_url:imageUrl,fetched_url:imageUrl}],videos
+        }, {
+          attemptId:'0123456789abcdef',
+          fetchImage:async () => ({bytes:Uint8Array.from([137,80,78,71,13,10,26,10])}),
+          fetchVideo: url => helpers.fetchNativeVideo(url,config,async (requestedUrl,options) => {
+            fetches.push(requestedUrl);
+            assert.equal(options.redirect,'manual');
+            if (mode === 'opaque redirect')
+              return {type:'opaqueredirect',status:0,ok:false,redirected:false,headers:new Headers(),body:null};
+            const response = nativeFetch
+              ? await fetch(requestedUrl,{...options,dispatcher,
+                ...(mode === 'rejected Fetch redirect' ? {redirect:'error'} : {})})
+              : new Response('<title>Just a moment...</title>',{status,headers});
+            if (response.body) {
+              const getReader = response.body.getReader.bind(response.body);
+              response.body.getReader = () => { bodyReads++; return getReader(); };
+            }
+            return response;
+          }),
+          onVideoDenial:() => { hostDenial = true; },
+          saveBytes:async (path,bytes) => saved.set(path,bytes)
+        });
+        return {storage:'receiver',status:'published',identity,hostDenial,
+          videos:record.evidence.videos,videoGaps:record.evidence.video_gaps};
+      };
+      await r.runner().importDiscovery(config,[sarrieriVideoQueue(urls)]);
+      await r.runner().start();
+      for (let i=0;i<3;i++) { await r.runner().tick(); r.advance(12000); }
+      assert.deepEqual(fetches,[videos[0].source_url]);
+      assert.deepEqual(transportSteps,nativeFetch ? [new URL(videos[0].source_url).pathname] : []);
+      assert.equal(bodyReads,0);
+      assert.equal(record.evidence.images.length,1);
+      assert.equal(record.evidence.images[0].original_url,imageUrl);
+      assert.ok([...saved.keys()].some(path => path.endsWith('/images/0.png')));
+      assert.ok([...saved.keys()].at(-1).endsWith('/complete.json'));
+      assert.deepEqual(record.evidence.videos,[]);
+      assert.equal(record.evidence.video_gaps.length,2);
+      assert.match(record.evidence.video_gaps[0].reason,
+        mode.toLowerCase().includes('redirect') ? /video redirect denied/ : /challenge/);
+      assert.equal(record.evidence.video_gaps[0].host_denial,true);
+      assert.match(record.evidence.video_gaps[1].reason,/paused after denial/);
+      assert.equal(hostDenial,true);
+      assert.equal(r.memory.run.status,'paused');
+      assert.equal(r.memory.run.products[0].hostDenial,true);
+      assert.equal(r.memory.run.products[0].status,'captured');
+      assert.deepEqual(r.visits,[urls[0]]);
+    });
   }
 });
 

@@ -532,7 +532,7 @@ test('native video fetch boundary requests only allowlisted first-party MP4 and 
   const mp4 = fs.readFileSync(path.join(__dirname,'fixtures/native-video-32x32.mp4'));
   const fetcher=async(url,options)=>{
     calls.push(url);
-    assert.equal(options.redirect,'error');
+    assert.equal(options.redirect,'manual');
     assert.equal(options.credentials,'include');
     return new Response(mp4);
   };
@@ -546,8 +546,8 @@ test('native video fetch boundary requests only allowlisted first-party MP4 and 
   await assert.rejects(helpers.fetchNativeVideo(valid,require('../site_config/www.primadonna.com.json'),fetcher),/allowlist/);
   await helpers.fetchNativeVideo(valid,config,fetcher);
   await assert.rejects(helpers.fetchNativeVideo(valid,config,async(url,options)=>{
-    calls.push(url);assert.equal(options.redirect,'error');
+    calls.push(url);assert.equal(options.redirect,'manual');
     return new Response('',{status:302,headers:{location:'https://evil.test/video.mp4'}});
-  }),/HTTP 302/);
+  }),/video redirect denied/);
   assert.deepEqual(calls,[valid,valid]);
 });

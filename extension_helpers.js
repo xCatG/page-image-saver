@@ -522,13 +522,22 @@
 
   async function fetchNativeVideo(raw, config, fetcher = globalThis.fetch) {
     const url = nativeVideoUrl(raw, config);
-    const response = await fetcher(url, {credentials: 'include', redirect: 'error', signal: AbortSignal.timeout(60000)});
+    let response;
+    try {
+      response = await fetcher(url, {credentials: 'include', redirect: 'manual', signal: AbortSignal.timeout(60000)});
+    } catch (error) {
+      if (/redirect/i.test(`${error?.message || error} ${error?.cause?.message || error?.cause || ''}`))
+        throw new Error('video redirect denied', {cause: error});
+      throw error;
+    }
+    if (response.type === 'opaqueredirect' || response.redirected || (response.status >= 300 && response.status < 400))
+      throw new Error('video redirect denied');
     let redirectedToChallenge = false;
     const location = response.headers.get('location');
     try { if (location) redirectedToChallenge = new URL(location, url).pathname.startsWith('/cdn-cgi/challenge-platform/'); } catch (_) {}
     if (/\bchallenge\b/i.test(response.headers.get('cf-mitigated') || '') || redirectedToChallenge)
       throw new Error('video challenge response header');
-    if (!response.ok || response.redirected) throw new Error(`video HTTP ${response.status}: ${url}`);
+    if (!response.ok) throw new Error(`video HTTP ${response.status}: ${url}`);
     if (/^text\/html\b/i.test(response.headers.get('content-type') || ''))
       throw new Error('video challenge response header');
     if (Number(response.headers.get('content-length')) > 128 * 1024 * 1024) throw new Error('video exceeds byte limit');
@@ -553,7 +562,7 @@
 
   function videoHostDenied(result) {
     return result?.hostDenial === true || (result?.videoGaps || result?.record?.evidence?.video_gaps || [])
-      .some(gap => gap.host_denial === true || /\b(403|429|captcha|challenge)\b/i.test(gap.reason));
+      .some(gap => gap.host_denial === true || /\b(403|429|captcha|challenge|video redirect denied)\b/i.test(gap.reason));
   }
 
   async function exportProductCapture(payload, io) {
@@ -603,7 +612,7 @@
           videos.push({...video, path, sha256, bytes: bytes.byteLength});
         } catch (error) {
           const reason = String(error?.message || error);
-          hostDenial = /\b(403|429|captcha|challenge)\b/i.test(reason);
+          hostDenial = /\b(403|429|captcha|challenge|video redirect denied)\b/i.test(reason);
           videoGaps.push({...video, reason, ...(hostDenial ? {host_denial: true} : {})});
           if (hostDenial) {
             io.onVideoDenial?.();

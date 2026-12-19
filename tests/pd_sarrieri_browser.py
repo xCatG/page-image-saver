@@ -314,7 +314,7 @@ class SavedPages(unittest.TestCase):
         page.context.route("**/*.mp4", route_video)
         page.context.route("**/*.m3u8", route_video)
         for url in (external, playlist, native):
-            with self.assertRaises(Exception):
+            with self.assertRaisesRegex(Exception, "video redirect denied" if url == native else "allowlist"):
                 page.evaluate("({config, url}) => PageImageSaverHelpers.fetchNativeVideo(url, config)", {"config":config,"url":url})
         self.assertEqual(requests, [native])
 
