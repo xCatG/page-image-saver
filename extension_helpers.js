@@ -1990,8 +1990,10 @@
         !doc.querySelector('product-media') || !Array.isArray(product.media)) fail('missing price or primary media');
     const color = [...colors][0];
     const selected = [...doc.querySelectorAll('input[name="options[Color]"]:checked')];
+    const label = doc.querySelector('[data-option-name="Color"] [data-label]')?.cloneNode(true);
+    label?.querySelectorAll('small').forEach(note => note.remove());
     if (selected.length !== 1 || selected[0].value !== color ||
-        doc.querySelector('[data-option-name="Color"] [data-label]')?.textContent.trim() !== color)
+        label?.textContent.trim() !== color)
       fail('selected color differs from product JSON');
     const pattern = /^https:\/\/sarrieri\.com\/cdn\/shop\/files\//;
     const imageMedia = product.media.filter(item => item?.media_type === 'image');

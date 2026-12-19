@@ -303,6 +303,17 @@ class SavedPages(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "selected color differs"):
             page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
 
+    def test_sarrieri_stock_note_does_not_mask_different_color(self):
+        row = next(r for r in ROWS if "gia-tanga" in r["file"])
+        page, config = self.open(row)
+        label = page.locator('[data-option-name="Color"] [data-label]')
+        original = label.inner_html()
+        page.evaluate("config => inspectTakeoverPage(config, 'capture', 'product')", config)
+        self.assertEqual(label.inner_html(), original)
+        label.evaluate("node => { node.innerHTML = 'Blue&nbsp;<small>(Last piece)</small>'; }")
+        with self.assertRaisesRegex(Exception, "Sarrieri: selected color differs from product JSON"):
+            page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
+
     def test_malformed_video_sources_preserve_primary_images(self):
         row = next(r for r in ROWS if "royal-jewel" in r["file"])
         for mode in ("object", "missing", "mixed", "null"):
