@@ -664,7 +664,7 @@ test('structured PDP validation reaches runner through actual content inspection
  page.globalThis=page;
  vm.createContext(page);
  vm.runInContext(source.slice(source.indexOf('function capturePageProductEvidence('),source.indexOf('function captureProductSeen(')),page);
- vm.runInContext(source.slice(source.indexOf('async function inspectTakeoverPage('),source.indexOf('async function inspectTakeoverPage(')+source.slice(source.indexOf('async function inspectTakeoverPage(')).indexOf('\nfunction ')),page);
+ vm.runInContext(source.slice(source.indexOf('function takeoverChallengePresent('),source.indexOf('async function inspectTakeoverPage(')+source.slice(source.indexOf('async function inspectTakeoverPage(')).indexOf('\nfunction ')),page);
  const start=source.indexOf('function takeoverEvidenceDiagnostic(');
  vm.runInContext(source.slice(start,source.indexOf("  } else if (message.action === 'takeoverDocumentCheck')",start))+'  }\n});',page);
  const b=bridge(); b.tab.status='complete'; b.tab.url=row.url;
@@ -850,4 +850,25 @@ test('between-click owned DOM challenge is persisted and unrelated tab report is
   assert.equal((await report(id)).success,true);
   assert.match((await b.io.listingDenial(run)).reason,/challenge/);
   assert.equal((await b.io.load(listingNext,{expect:'listing'})).kind,'challenge');
+});
+
+test('challenge returned by advance after authorization is persisted before another listing action', async () => {
+  const b = bridge({catalogTakeoverRun:listingRun()});
+  const {nav} = installListingMock(b);
+  await b.io.load(listingUrl,{expect:'listing'});
+  const run = b.stored.catalogTakeoverRun;
+  run.listings.visited = [{url:listingUrl,next_url:listingNext,documentId:'listing-doc'}];
+  run.listings.queue = [listingNext];
+  run.current = {phase:'listing',url:listingNext};
+  let advances = 0;
+  b.chrome.tabs.sendMessage = (_id,message,cb) => {
+    assert.equal(message.action,'takeoverAdvanceListing');
+    advances++;
+    cb({success:true,page:{kind:'challenge',url:listingUrl}});
+  };
+  assert.equal((await b.io.load(listingNext,{expect:'listing'})).kind,'challenge');
+  assert.match((await b.io.listingDenial(run)).reason,/challenge/);
+  assert.equal((await b.io.load(listingNext,{expect:'listing'})).kind,'challenge');
+  assert.equal(advances,1);
+  assert.deepEqual(nav,[listingUrl]);
 });

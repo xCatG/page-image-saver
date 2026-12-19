@@ -168,6 +168,31 @@ class SavedPages(unittest.TestCase):
                async () => { throw new Error('listing HTTP 429'); })""", {"config":config,"previous":row["url"]})
         self.assertEqual(page.evaluate("window.fixtureClicks"), 0)
 
+    def test_listing_challenge_appears_during_authorization(self):
+        row = next(r for r in ROWS if r["file"] == "sarrieri-listing-4.html")
+        for mode in ("text", "marker"):
+            with self.subTest(mode=mode):
+                page, config = self.open(row)
+                result = page.evaluate("""async ({config, previous, mode}) => {
+                    let clicks = 0;
+                    const button = document.querySelector('collection-load-more button');
+                    button.addEventListener('click', () => clicks++);
+                    const result = await advanceCumulativeListing(config,
+                        'https://sarrieri.com/en-us/collections/lingerie?page=5', previous, 'fixture',
+                        async () => {
+                            await Promise.resolve();
+                            const overlay = document.createElement('div');
+                            if (mode === 'text') overlay.textContent = 'Verify you are human';
+                            else overlay.setAttribute('data-sitekey', 'fixture');
+                            document.body.prepend(overlay);
+                        });
+                    return {result, clicks, connected: button.isConnected, disabled: button.disabled};
+                }""", {"config":config,"previous":row["url"],"mode":mode})
+                self.assertEqual(result["result"]["kind"], "challenge")
+                self.assertEqual(result["clicks"], 0)
+                self.assertTrue(result["connected"])
+                self.assertFalse(result["disabled"])
+
     def test_prima_donna_mixed_gallery_is_rejected_or_unbound(self):
         row = next(r for r in ROWS if r.get("id") == "0141886ZWA")
         page, config = self.open(row)

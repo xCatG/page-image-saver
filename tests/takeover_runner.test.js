@@ -1322,6 +1322,68 @@ test('Downloads video 403 pauses before visiting another product', async () => {
   }
 });
 
+test('native video challenge headers stop acquisition before reading bytes and pause the runner', async () => {
+  const helpers = require('../extension_helpers.js');
+  const config = require('../site_config/sarrieri.com.json');
+  const urls = ['https://sarrieri.com/en-us/products/bra-cream','https://sarrieri.com/en-us/products/bra-blue'];
+  const pages = Object.fromEntries(urls.map(url => [url,{kind:'product',url,product:{name:'Bra',color:'Cream'}}]));
+  const videos = ['one','two'].map(name => ({
+    source_url: `https://sarrieri.com/cdn/shop/videos/c/vp/fixture/${name}.mp4`,
+    rendition: {format:'mp4',width:32,height:32}
+  }));
+  const imageUrl = 'https://sarrieri.com/cdn/shop/files/cream.png';
+  for (const [status,headers] of [
+    [200,{'cf-mitigated':'challenge','content-type':'text/html'}],
+    [200,{'cf-mitigated':'challenge','content-type':'video/mp4'}],
+    [302,{'location':'/cdn-cgi/challenge-platform/fixture'}],
+    [200,{'content-type':'text/html; charset=utf-8'}]
+  ]) {
+    const r = rig(pages,{}, {verifyResult:{storage:'receiver',status:'missing'}});
+    const fetches = [], saved = new Map();
+    let bodyReads = 0, hostDenial = false, record;
+    r.io.capture = async (url,scope) => {
+      const identity = helpers.captureIdentity(url,'url','Cream');
+      record = await helpers.exportProductCapture({
+        identity, product:{name:'Bra'}, scope, captured_at:'2026-12-18T00:00:00Z',
+        html:'<html></html>',jsonld:[],images:[{original_url:imageUrl,fetched_url:imageUrl}],videos
+      }, {
+        attemptId:'0123456789abcdef',
+        fetchImage:async () => ({bytes:Uint8Array.from([137,80,78,71,13,10,26,10])}),
+        fetchVideo: url => helpers.fetchNativeVideo(url,config,async requestedUrl => {
+          fetches.push(requestedUrl);
+          const response = new Response('<title>Just a moment...</title>',{status,headers});
+          const getReader = response.body.getReader.bind(response.body);
+          response.body.getReader = () => { bodyReads++; return getReader(); };
+          return response;
+        }),
+        onVideoDenial:() => { hostDenial = true; },
+        saveBytes:async (path,bytes) => saved.set(path,bytes)
+      });
+      return {storage:'receiver',status:'published',identity,hostDenial,
+        videos:record.evidence.videos,videoGaps:record.evidence.video_gaps};
+    };
+    await r.runner().importDiscovery(config,[sarrieriVideoQueue(urls)]);
+    await r.runner().start();
+    for (let i=0;i<3;i++) { await r.runner().tick(); r.advance(12000); }
+    assert.deepEqual(fetches,[videos[0].source_url]);
+    assert.equal(bodyReads,0);
+    assert.equal(record.evidence.images.length,1);
+    assert.equal(record.evidence.images[0].original_url,imageUrl);
+    assert.ok([...saved.keys()].some(path => path.endsWith('/images/0.png')));
+    assert.ok([...saved.keys()].at(-1).endsWith('/complete.json'));
+    assert.deepEqual(record.evidence.videos,[]);
+    assert.equal(record.evidence.video_gaps.length,2);
+    assert.match(record.evidence.video_gaps[0].reason,/challenge/);
+    assert.equal(record.evidence.video_gaps[0].host_denial,true);
+    assert.match(record.evidence.video_gaps[1].reason,/paused after denial/);
+    assert.equal(hostDenial,true);
+    assert.equal(r.memory.run.status,'paused');
+    assert.equal(r.memory.run.products[0].hostDenial,true);
+    assert.equal(r.memory.run.products[0].status,'captured');
+    assert.deepEqual(r.visits,[urls[0]]);
+  }
+});
+
 test('video coverage distinguishes legacy skips, verified empty media, and recorded gaps', async () => {
   const config = require('../site_config/sarrieri.com.json');
   const url = 'https://sarrieri.com/en-us/products/bra-cream';

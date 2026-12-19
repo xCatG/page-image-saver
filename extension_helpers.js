@@ -523,7 +523,14 @@
   async function fetchNativeVideo(raw, config, fetcher = globalThis.fetch) {
     const url = nativeVideoUrl(raw, config);
     const response = await fetcher(url, {credentials: 'include', redirect: 'error', signal: AbortSignal.timeout(60000)});
+    let redirectedToChallenge = false;
+    const location = response.headers.get('location');
+    try { if (location) redirectedToChallenge = new URL(location, url).pathname.startsWith('/cdn-cgi/challenge-platform/'); } catch (_) {}
+    if (/\bchallenge\b/i.test(response.headers.get('cf-mitigated') || '') || redirectedToChallenge)
+      throw new Error('video challenge response header');
     if (!response.ok || response.redirected) throw new Error(`video HTTP ${response.status}: ${url}`);
+    if (/^text\/html\b/i.test(response.headers.get('content-type') || ''))
+      throw new Error('video challenge response header');
     if (Number(response.headers.get('content-length')) > 128 * 1024 * 1024) throw new Error('video exceeds byte limit');
     const reader = response.body.getReader();
     const chunks = [];

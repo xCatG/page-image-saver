@@ -32,7 +32,7 @@ function listing({page = 1, readyAt = 600, current = page, initialCurrent = null
     capturePageProduct: () => null, captureProductSeen: () => false,
     takeoverDocumentId: 'document', PageImageSaverHelpers: require('../extension_helpers')};
   sandbox.globalThis = sandbox;
-  vm.runInNewContext(source.slice(source.indexOf('async function inspectTakeoverPage('),
+  vm.runInNewContext(source.slice(source.indexOf('function takeoverChallengePresent('),
     source.indexOf('// A site must be explicitly enabled')), sandbox);
   return {inspect: () => sandbox.inspectTakeoverPage(config, 'discovery'), elapsed: () => now};
 }

@@ -2767,19 +2767,21 @@ function takeoverCategoryFromEvidence(breadcrumbCategory = '') {
     document.querySelector('[itemprop="category"], nav.breadcrumbs, .breadcrumbs')?.textContent?.trim() || '';
 }
 
+function takeoverChallengePresent(widget = null, config = null) {
+  const markerSelector = 'iframe[src*="captcha"], .g-recaptcha, [data-sitekey]';
+  const challengeText = `${document.title} ${document.body?.innerText?.slice(0, 2000) || ''}`;
+  const hasChallengeMarker = widget
+    ? Array.from(document.querySelectorAll(markerSelector)).some(node => !(typeof widget === 'function' ? widget(node, config) : node.matches(widget)))
+    : document.querySelector(markerSelector);
+  return /verify you are human|unusual traffic|access denied|captcha|bot challenge/i.test(challengeText) ||
+    !!hasChallengeMarker;
+}
+
 async function inspectTakeoverPage(config, mode = 'capture', expect = null, challengeOnly = false) {
   const hook = globalThis.PageImageSaverHelpers.siteHooks?.[config.product?.renditionResolver];
   const widget = !challengeOnly && new RegExp(config.product?.pathPattern || '^$').test(window.location.pathname)
     ? hook?.nonChallengeWidget : null;
-  const markerSelector = 'iframe[src*="captcha"], .g-recaptcha, [data-sitekey]';
-  const challenged = () => {
-    const challengeText = `${document.title} ${document.body?.innerText?.slice(0, 2000) || ''}`;
-    const hasChallengeMarker = widget
-      ? Array.from(document.querySelectorAll(markerSelector)).some(node => !(typeof widget === 'function' ? widget(node, config) : node.matches(widget)))
-      : document.querySelector(markerSelector);
-    return /verify you are human|unusual traffic|access denied|captcha|bot challenge/i.test(challengeText) ||
-      !!hasChallengeMarker;
-  };
+  const challenged = () => takeoverChallengePresent(widget, config);
   if (challenged()) return {kind: 'challenge', url: window.location.href};
   // HTTP error documents carry no trustworthy product evidence; inspect only for a challenge.
   if (challengeOnly) return {url: window.location.href};
@@ -2968,6 +2970,7 @@ async function advanceCumulativeListing(config, expectedUrl, previousUrl, previo
   const button = document.querySelector(selector);
   if (!button || button.disabled) throw new Error('cumulative load-more control unavailable');
   await authorize(); // Recheck the durable host denial immediately before clicking.
+  if (takeoverChallengePresent()) return {kind: 'challenge', url: window.location.href};
   if (takeoverDocumentId !== previousDocumentId || !helpers.sameDocumentUrl(window.location.href, previousUrl) ||
       !button.isConnected || button.disabled) throw new Error('cumulative listing document changed before click');
   button.click();
@@ -3076,10 +3079,7 @@ function watchListingChallenge(config, listingStartedAt) {
   const check = () => {
     scheduled = false;
     if (listingChallengeWatch?.startedAt !== listingStartedAt) return;
-    const text = `${document.title} ${document.body?.innerText?.slice(0, 2000) || ''}`;
-    const challenge = /verify you are human|unusual traffic|access denied|captcha|bot challenge/i.test(text) ||
-      !!document.querySelector('iframe[src*="captcha"], .g-recaptcha, [data-sitekey]');
-    if (challenge) {
+    if (takeoverChallengePresent()) {
       observer.disconnect();
       chrome.runtime.sendMessage({action: 'takeoverListingChallenge', listingStartedAt})
         .catch(error => console.error('listing challenge report failed', error));
