@@ -193,6 +193,87 @@ class SavedPages(unittest.TestCase):
                 self.assertTrue(result["connected"])
                 self.assertFalse(result["disabled"])
 
+    def test_prima_donna_hero_second_preserves_gallery(self):
+        row = next(r for r in ROWS if r.get("id") == "0161811ZWA")
+        page, config = self.open(row)
+        original = page.evaluate("config => captureGallery(config, 'site')", config)
+        page.evaluate("""() => {
+          const gallery = document.querySelector('[data-sentry-element="ProductImagesContainer"]');
+          const [first, second] = gallery.querySelectorAll('img[srcset]');
+          second.after(first);
+        }""")
+        result = page.evaluate("config => inspectTakeoverPage(config, 'capture', 'product')", config)
+        self.assertEqual(result["product"]["product_id"], row["id"])
+        self.assertEqual(page.evaluate("config => captureGallery(config, 'site')", config), original)
+
+    def test_prima_donna_missing_rendered_hero_is_rejected(self):
+        row = next(r for r in ROWS if r.get("id") == "0161811ZWA")
+        page, config = self.open(row)
+        page.evaluate("""() => {
+          const gallery = document.querySelector('[data-sentry-element="ProductImagesContainer"]');
+          const hero = document.querySelector('meta[property="og:image"]').content;
+          for (const img of gallery.querySelectorAll('img[srcset]')) {
+            const url = new URL(img.getAttribute('srcset').trim().split(/\\s+/)[0]);
+            if (url.pathname === new URL(hero).pathname) img.remove();
+          }
+        }""")
+        with self.assertRaisesRegex(Exception, "rendered gallery does not match"):
+            page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
+
+    def test_prima_donna_december_image_order(self):
+        for product_id in ("0161811ZWA", "0141886ZWA"):
+            with self.subTest(product_id=product_id):
+                row = next(r for r in ROWS if r.get("id") == product_id)
+                page, config = self.open(row)
+                expected = page.evaluate("""() => [
+                    document.querySelector('meta[property="og:image"]').content,
+                    ...captureJsonLd()[0].image
+                ]""")
+                self.assertEqual(page.evaluate("config => captureGallery(config, 'site')", config), expected)
+
+    def test_prima_donna_foreign_rendered_hero_is_unbound(self):
+        foreign = next(r for r in ROWS if r.get("id") == "0141886ZWA")
+        other_page, _ = self.open(foreign)
+        other_hero = other_page.locator('meta[property="og:image"]').get_attribute("content")
+        white_hero = (
+            "https://images.ctfassets.net/3zzevkhc8io9/1Ox7rM5piNrOnrbXLc9go0/"
+            "0d81f86c3f4323707f307ee26a2eedd5/"
+            "eservices_primadonna-lingerie-underwired_brafull_briefs-deauville-0161811-white0561811-white-277524.jpg"
+        )
+        row = next(r for r in ROWS if r.get("id") == "0161811ZWA")
+        for name, hero in (("First Night", other_hero), ("white Deauville", white_hero)):
+            with self.subTest(name=name):
+                page, config = self.open(row)
+                original = page.evaluate("config => captureGallery(config, 'site')", config)
+                page.evaluate("""otherHero => {
+                    const gallery = document.querySelector('[data-sentry-element="ProductImagesContainer"]');
+                    const [first, second] = gallery.querySelectorAll('img[srcset]');
+                    second.after(first);
+                    document.querySelector('meta[property="og:image"]').content = otherHero;
+                    const img = document.createElement('img');
+                    img.srcset = otherHero;
+                    second.after(img);
+                }""", hero)
+                evidence = page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
+                self.assertEqual(evidence["microdata"]["productID"], row["id"])
+                self.assertEqual(evidence["images"], original[1:])
+                self.assertNotIn(hero, evidence["images"])
+                self.assertIn(hero, evidence["microdata"]["unbound_rendered_images"])
+
+    def test_prima_donna_first_rendered_opaque_hero_preserves_gallery(self):
+        row = next(r for r in ROWS if r.get("id") == "0161811ZWA")
+        page, config = self.open(row)
+        original = page.evaluate("config => captureGallery(config, 'site')", config)
+        opaque_hero = "https://images.ctfassets.net/fixture/opaque.jpg"
+        page.evaluate("""opaqueHero => {
+            const gallery = document.querySelector('[data-sentry-element="ProductImagesContainer"]');
+            gallery.querySelector('img[srcset]').srcset = opaqueHero;
+            document.querySelector('meta[property="og:image"]').content = opaqueHero;
+        }""", opaque_hero)
+        evidence = page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
+        self.assertEqual(evidence["images"], [opaque_hero, *original[1:]])
+        self.assertNotIn(opaque_hero, evidence["microdata"]["unbound_rendered_images"])
+
     def test_prima_donna_mixed_gallery_is_rejected_or_unbound(self):
         row = next(r for r in ROWS if r.get("id") == "0141886ZWA")
         page, config = self.open(row)
@@ -274,6 +355,17 @@ class SavedPages(unittest.TestCase):
         page, config = self.open(row)
         page.evaluate("document.querySelector('input[name=\"options[Color]\"]:checked').value = 'Blue'")
         with self.assertRaisesRegex(Exception, "selected color differs"):
+            page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
+
+    def test_sarrieri_stock_note_does_not_mask_different_color(self):
+        row = next(r for r in ROWS if "gia-tanga" in r["file"])
+        page, config = self.open(row)
+        label = page.locator('[data-option-name="Color"] [data-label]')
+        original = label.inner_html()
+        page.evaluate("config => inspectTakeoverPage(config, 'capture', 'product')", config)
+        self.assertEqual(label.inner_html(), original)
+        label.evaluate("node => { node.innerHTML = 'Blue&nbsp;<small>(Last piece)</small>'; }")
+        with self.assertRaisesRegex(Exception, "Sarrieri: selected color differs from product JSON"):
             page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
 
     def test_malformed_video_sources_preserve_primary_images(self):

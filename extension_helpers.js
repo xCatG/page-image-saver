@@ -1941,12 +1941,18 @@
       return mediaKey(raw);
     });
     const hero = primaryMediaUrl(doc.querySelector('meta[property="og:image"]')?.content, canonical, pattern);
+    const heroKey = mediaKey(hero);
     const distinctRendered = [...new Set(rendered)];
     const matches = distinctRendered.filter(url => imageKeys.has(url));
-    if (distinctRendered[0] !== mediaKey(hero) || matches.length < Math.min(2, imageKeys.size))
+    if (!distinctRendered.includes(heroKey) || matches.length < Math.min(2, imageKeys.size))
       fail('rendered gallery does not match ProductGroup and canonical hero');
     const otherColors = new Set(group.hasVariant.filter(item => item.productID !== id).flatMap(variantMediaKeys));
-    const boundImages = [...new Set([hero, ...images])];
+    const styleColor = new RegExp(`(^|[^0-9])${id.slice(0, 7)}-([a-z_]+)`, 'i');
+    const colorTag = raw => new URL(raw).pathname.split('/').pop().match(styleColor)?.[2].toLowerCase();
+    const heroTag = colorTag(hero);
+    const heroBound = imageKeys.has(heroKey) || distinctRendered[0] === heroKey ||
+      (heroTag && images.some(image => colorTag(image) === heroTag));
+    const boundImages = [...new Set(heroBound ? [hero, ...images] : images)];
     const boundKeys = new Set(boundImages.map(mediaKey));
     if ([...boundKeys, ...distinctRendered].some(key => otherColors.has(key) && !selectedKeys.has(key)))
       fail('gallery contains another variant image without selected-variant sharing evidence');
@@ -1990,8 +1996,10 @@
         !doc.querySelector('product-media') || !Array.isArray(product.media)) fail('missing price or primary media');
     const color = [...colors][0];
     const selected = [...doc.querySelectorAll('input[name="options[Color]"]:checked')];
+    const label = doc.querySelector('[data-option-name="Color"] [data-label]')?.cloneNode(true);
+    label?.querySelectorAll('small').forEach(note => note.remove());
     if (selected.length !== 1 || selected[0].value !== color ||
-        doc.querySelector('[data-option-name="Color"] [data-label]')?.textContent.trim() !== color)
+        label?.textContent.trim() !== color)
       fail('selected color differs from product JSON');
     const pattern = /^https:\/\/sarrieri\.com\/cdn\/shop\/files\//;
     const imageMedia = product.media.filter(item => item?.media_type === 'image');
