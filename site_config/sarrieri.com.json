@@ -1,0 +1,29 @@
+{
+  "domain": "sarrieri.com",
+  "platform": "shopify",
+  "locale": "en-US",
+  "market": "us",
+  "currency": "USD",
+  "colorVariantStrategy": "separate-url",
+  "listing": {
+    "productLinkSelector": "a.card-product__content[href*=\"/en-us/products/\"]",
+    "inspector": "cumulative-listing",
+    "pagination": {
+      "type": "cumulative",
+      "path": "/en-us/collections/lingerie",
+      "parameter": "page"
+    },
+    "endCheck": {
+      "type": "no-new-products"
+    }
+  },
+  "product": {
+    "pageSelector": "product-media",
+    "allImagesSelector": "product-media img",
+    "renditionResolver": "sarrieri-shopify",
+    "pathPattern": "^/en-us/products/",
+    "lazyLoad": false,
+    "videos": true
+  },
+  "notes": "US lingerie collection only; primary Shopify product media and single Color option; preserve original CDN images and select native MP4 up to 1080p."
+}

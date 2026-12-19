@@ -472,3 +472,39 @@ test('v1 export keeps scope metadata outside the completion product and evidence
   assert.deepEqual(evidence.jsonld, [source]);
   assert.equal(facts.category, source.category);
 });
+
+test('MP4 evidence is hashed; bad or denied renditions preserve image completion and record gaps', async () => {
+  const video = {source_url:'https://shop.example.test/cdn/shop/videos/video.mp4',
+    rendition:{format:'mp4',height:1080,width:606}};
+  const box = (type, body) => {
+    const length = Buffer.alloc(4); length.writeUInt32BE(8 + body.length);
+    return Buffer.concat([length, Buffer.from(type), body]);
+  };
+  const mp4 = Buffer.concat([box('ftyp', Buffer.from('isom0000')), box('moov', Buffer.alloc(0)),
+    box('mdat', Buffer.from('video'))]);
+  const imageUrl = 'https://shop.example.test/image.png';
+  const payload = {identity:helpers.captureIdentity('https://shop.example.test/bra', 'url', 'Black'),
+    product:{name:'Bra'}, captured_at:'2026-12-18T00:00:00Z',scope:{decision:'review',reason:'fixture'},
+    html:'<html></html>',jsonld:[],images:[{original_url:imageUrl,fetched_url:imageUrl}],videos:[video]};
+  for (const outcome of ['valid','invalid','denied','upload']) {
+    const saves = new Map();
+    const result = await helpers.exportProductCapture(payload,{
+      attemptId:'0123456789abcdef',
+      fetchImage:async()=>({bytes:Uint8Array.from([137,80,78,71,13,10,26,10])}),
+      fetchVideo:async()=>{
+        if (outcome === 'denied') throw new Error('video HTTP 403');
+        return {bytes:outcome === 'valid' || outcome === 'upload' ? mp4 : Buffer.from('<html>')};
+      },
+      saveBytes:async(path, bytes)=>{
+        if (outcome === 'upload' && path.includes('/videos/')) throw new Error('receiver rejected video');
+        saves.set(path, bytes);
+      }
+    });
+    assert.equal(result.evidence.images.length,1);
+    assert.ok([...saves.keys()].at(-1).endsWith('/complete.json'));
+    assert.equal(result.evidence.videos.length, outcome === 'valid' ? 1 : 0);
+    assert.equal(result.evidence.video_gaps.length, outcome === 'valid' ? 0 : 1);
+    if (outcome === 'valid') assert.equal(result.evidence.videos[0].sha256,
+      crypto.createHash('sha256').update(mp4).digest('hex'));
+  }
+});

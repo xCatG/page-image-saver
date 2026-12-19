@@ -408,6 +408,26 @@
     throw new Error(`unsupported fetched image format: ${fetchedUrl.slice(0, 200)} (content type: ${contentType || 'unknown'})`);
   }
 
+  function validateMp4(bytes) {
+    if (!bytes.length || bytes.length > 128 * 1024 * 1024) throw new Error('invalid video byte count');
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const boxes = new Set();
+    for (let offset = 0; offset < bytes.length;) {
+      if (bytes.length - offset < 8) throw new Error('truncated MP4 box');
+      let size = view.getUint32(offset);
+      const type = String.fromCharCode(...bytes.subarray(offset + 4, offset + 8));
+      let header = 8;
+      if (size === 1) {
+        if (bytes.length - offset < 16) throw new Error('truncated MP4 box');
+        size = Number(view.getBigUint64(offset + 8)); header = 16;
+      } else if (size === 0) size = bytes.length - offset;
+      if (size < header || offset + size > bytes.length) throw new Error('invalid MP4 box size');
+      if (offset === 0 && (type !== 'ftyp' || size < header + 8)) throw new Error('missing MP4 file type header');
+      boxes.add(type); offset += size;
+    }
+    if (!['ftyp', 'moov', 'mdat'].every(type => boxes.has(type))) throw new Error('missing MP4 boxes');
+  }
+
   async function exportProductCapture(payload, io) {
     const encode = value => new TextEncoder().encode(value);
     const identityHash = await captureSha256(encode(JSON.stringify(captureIdentityKey(payload.identity)) + '\n'));
@@ -441,8 +461,30 @@
         original_url: requested.original_url, fetched_url: fetchedUrl});
     }
     if (!images.length) throw new Error('no selected product images');
+    const videos = [], videoGaps = [...(payload.videoGaps || [])];
+    if (payload.videos) {
+      for (const [index, video] of payload.videos.entries()) {
+        try {
+          const fetched = await io.fetchVideo(video.source_url);
+          const bytes = fetched.bytes instanceof Uint8Array ? fetched.bytes : new Uint8Array(fetched.bytes);
+          validateMp4(bytes);
+          const path = `videos/${index}.mp4`;
+          const sha256 = await captureSha256(bytes);
+          await io.saveBytes(`${base}/${path}`, bytes);
+          videos.push({...video, path, sha256, bytes: bytes.byteLength});
+        } catch (error) {
+          videoGaps.push({...video, reason: String(error?.message || error)});
+          if (/\b(403|429|captcha|challenge)\b/i.test(String(error?.message || error))) {
+            for (const remaining of payload.videos.slice(index + 1))
+              videoGaps.push({...remaining, reason: 'video acquisition paused after denial'});
+            break;
+          }
+        }
+      }
+    }
     const completion = buildCaptureCompletion({identity: payload.identity, captured_at: payload.captured_at,
       scope: payload.scope, product: payload.product, html: htmlRef, jsonld: jsonldRef, images});
+    if (payload.videos) Object.assign(completion.evidence, {videos, video_gaps: videoGaps});
     await io.saveBytes(`${base}/complete.json`, encode(JSON.stringify(completion)));
     return completion;
   }
@@ -1591,7 +1633,161 @@
     return {...captureProductEvidence(jsonld, microdata), facts, fact_source: 'microdata'};
   }
 
+  function primaDonnaId(value) {
+    try {
+      const url = new URL(value);
+      if (url.origin !== 'https://www.primadonna.com' || url.username || url.password) return null;
+      return url.pathname.match(/^\/en-us\/p\/[^/]+-(\d{7}[A-Z0-9]{3})$/)?.[1] || null;
+    } catch (_) { return null; }
+  }
+
+  function primaDonnaSameProduct(a, b) {
+    const id = primaDonnaId(a);
+    return !!id && id === primaDonnaId(b);
+  }
+
+  function cumulativeListing(doc, pageUrl, config) {
+    const url = new URL(pageUrl);
+    const {path, parameter} = config.listing.pagination;
+    if (url.origin !== 'https://' + config.domain || url.pathname !== path)
+      throw new Error('Unexpected US lingerie listing URL');
+    const current = Number(url.searchParams.get(parameter) || 1);
+    if (!Number.isSafeInteger(current) || current < 1) throw new Error('Invalid listing page');
+    const cards = [...doc.querySelectorAll(config.listing.productLinkSelector)].map(node => {
+      const product = new URL(node.href);
+      if (product.origin !== url.origin || product.username || product.password ||
+          !(config.domain === 'www.primadonna.com' ? primaDonnaId(product.href) :
+            /^\/en-us\/products\/[^/]+$/.test(product.pathname)))
+        throw new Error('Invalid US product link');
+      product.search = ''; product.hash = '';
+      return {url: product.href, card_text: node.textContent.replace(/\s+/g, ' ').trim() || node.getAttribute('aria-label') || ''};
+    });
+    if (!cards.length) throw new Error('Lingerie product grid missing');
+    url.searchParams.set(parameter, String(current + 1));
+    return {products: [...new Set(cards.map(card => card.url))], cards,
+      next: url.href, end: {type: 'no-new-products', current}};
+  }
+
+  function primaryMediaUrl(raw, base, pattern) {
+    const url = new URL(raw, base);
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash ||
+        !pattern.test(url.href)) throw productEvidenceError('Invalid primary media URL');
+    return url.href;
+  }
+
+  function primaDonnaDecember(doc, pageUrl, _config, readJsonLd) {
+    const fail = reason => { throw productEvidenceError('Prima Donna: ' + reason); };
+    const canonical = doc.querySelector('link[rel=canonical]')?.href;
+    const id = primaDonnaId(canonical);
+    if (!id || !primaDonnaSameProduct(pageUrl, canonical) || new URL(canonical).search || new URL(canonical).hash)
+      fail('US canonical identity mismatch');
+    const jsonld = readJsonLd();
+    const legacy = doc.querySelectorAll('script#__NEXT_DATA__');
+    if (legacy.length) {
+      if (legacy.length !== 1) fail('ambiguous legacy product data');
+      const {facts, images} = vandeveldeProduct(JSON.parse(legacy[0].textContent), canonical);
+      return {microdata: {name: facts.name, sku: facts.sku, productID: facts.product_id, color: facts.color,
+        offers: {price: facts.offers.price, priceCurrency: facts.offers.currency}, category: facts.category},
+        jsonld, images, videos: [], videoGaps: []};
+    }
+    if (doc.querySelector('meta[property="og:locale"]')?.content !== 'en-us') fail('US locale mismatch');
+    const groups = jsonld.filter(group => group?.['@type'] === 'ProductGroup' && group.productGroupID === id.slice(0, 7));
+    if (groups.length !== 1) fail('missing or ambiguous ProductGroup');
+    const group = groups[0];
+    const variants = (group.hasVariant || []).filter(item => item.productID === id);
+    if (variants.length !== 1) fail('missing or ambiguous current variant');
+    const variant = variants[0];
+    const variantUrl = new URL(variant.url);
+    if (variantUrl.origin !== new URL(canonical).origin || variantUrl.username || variantUrl.password ||
+        variantUrl.search || variantUrl.hash || '/en-us/p' + variantUrl.pathname !== new URL(canonical).pathname ||
+        variant.inProductGroupWithID !== group.productGroupID) fail('variant URL mismatch');
+    if (!variant.color?.trim() || !group.name?.trim() || variant.offers?.priceCurrency !== 'USD' ||
+        !Number.isFinite(variant.offers.price) || variant.offers.price < 0) fail('missing color, name or USD price');
+    const gallery = doc.querySelector('[data-sentry-element="ProductImagesContainer"]');
+    if (!gallery || !Array.isArray(group.image) || !group.image.length) fail('missing primary gallery');
+    const pattern = /^https:\/\/(?:images\.ctfassets\.net|media\.lingeriestyling\.com)\//;
+    const images = group.image.map(raw => primaryMediaUrl(raw, canonical, pattern));
+    const rendered = [...gallery.querySelectorAll('img[srcset]:not([alt="Video | Primadonna"])')].map(img => {
+      const raw = img.getAttribute('srcset').trim().split(/\s+/)[0];
+      const url = new URL(primaryMediaUrl(raw, canonical, pattern));
+      if (url.hostname === 'images.ctfassets.net')
+        for (const key of ['fit', 'fm', 'q', 'w', 'h']) url.searchParams.delete(key);
+      return url.href;
+    });
+    if (!rendered.length || !rendered.some(url => images.includes(url))) fail('rendered gallery does not match ProductGroup');
+    const videos = [];
+    const videoGaps = [...gallery.querySelectorAll('video[data-video-id]')].map(node => ({
+      provider: 'brightcove', video_id: node.dataset.videoId, poster_url: node.getAttribute('poster'),
+      reason: 'no evidenced direct MP4 rendition'}));
+    const microdata = {name: group.name, productID: id, sku: group.productGroupID, color: variant.color,
+      offers: {price: String(variant.offers.price), priceCurrency: 'USD'}, category: group.category?.join(' / '),
+      url: canonical};
+    return {microdata, jsonld, images: [...new Set([...rendered, ...images])], videos, videoGaps};
+  }
+
+  function sarrieriProduct(doc, pageUrl, _config, readJsonLd) {
+    const fail = reason => { throw productEvidenceError('Sarrieri: ' + reason); };
+    const canonical = doc.querySelector('link[rel=canonical]')?.href;
+    const page = new URL(pageUrl);
+    const script = doc.querySelector('script#back-in-stock-helper')?.textContent || '';
+    const match = script.match(/_BISConfig\.product\s*=\s*(\{[^\n]*\})\s*;/);
+    let product;
+    try { product = JSON.parse(match?.[1]); } catch (_) { fail('missing primary product JSON'); }
+    if (page.origin !== 'https://sarrieri.com' || page.pathname !== '/en-us/products/' + product.handle ||
+        canonical !== page.origin + page.pathname || !Number.isSafeInteger(product.id)) fail('US canonical identity mismatch');
+    const currencies = [...doc.scripts].flatMap(node => [...node.textContent.matchAll(/Shopify\.currency\s*=\s*(\{[^}]+\})/g)])
+      .map(match => { try { return JSON.parse(match[1]).active; } catch (_) { return null; } });
+    if (!currencies.length || currencies.some(currency => currency !== 'USD') ||
+        doc.querySelector('meta[property="og:price:currency"]')?.content !== 'USD' ||
+        Number(doc.querySelector('meta[property="og:price:amount"]')?.content) !== product.price / 100) fail('USD price mismatch');
+    const index = product.options?.indexOf('Color');
+    const colors = new Set(product.variants?.map(variant => variant.options?.[index]));
+    if (index < 0 || colors.size !== 1 || ![...colors][0]?.trim()) fail('ambiguous color identity');
+    if (!product.title?.trim() || !Number.isSafeInteger(product.price) || product.price < 0 ||
+        !doc.querySelector('product-media') || !Array.isArray(product.media)) fail('missing price or primary media');
+    const pattern = /^https:\/\/sarrieri\.com\/cdn\/shop\/files\//;
+    const images = product.media.filter(item => item.media_type === 'image')
+      .map(item => primaryMediaUrl(item.src, canonical, pattern));
+    if (!images.length) fail('primary media images missing');
+    const videos = [], videoGaps = [];
+    for (const item of product.media.filter(item => item.media_type === 'video')) {
+      const best = (item.sources || []).filter(source => source.format === 'mp4' &&
+        Number.isInteger(source.height) && source.height > 0 && source.height <= 1080 &&
+        Number.isInteger(source.width) && source.width > 0)
+        .sort((a,b) => b.height - a.height || b.width - a.width)[0];
+      try {
+        if (!best) throw new Error('no MP4 rendition at or below 1080p');
+        const source_url = primaryMediaUrl(best.url, canonical, /^https:\/\/sarrieri\.com\/cdn\/shop\/videos\/.*\.mp4(?:\?|$)/);
+        if (!videos.some(video => video.source_url === source_url))
+          videos.push({source_url, rendition: {format: 'mp4', height: best.height, width: best.width}});
+      } catch (error) {
+        videoGaps.push({provider: 'shopify', video_id: String(item.id), reason: error.message});
+      }
+    }
+    const microdata = {name: product.title, productID: String(product.id), sku: null, color: [...colors][0],
+      offers: {price: (product.price / 100).toFixed(2), priceCurrency: 'USD'}, category: product.type,
+      vendor: product.vendor, url: canonical};
+    return {microdata, jsonld: readJsonLd(), images, videos, videoGaps};
+  }
+
+  function boundProductEvidence(reader, ...args) {
+    const {microdata, jsonld} = reader(...args);
+    const evidence = captureProductEvidence([], microdata);
+    return {...evidence, jsonld, facts: {...evidence.facts, category: microdata.category}};
+  }
+
   const siteHooks = {
+    'cumulative-listing': {inspectListing: cumulativeListing},
+    'primadonna-december': {
+      productEvidence: (...args) => boundProductEvidence(primaDonnaDecember, ...args),
+      documentGallery: (doc, config, pageUrl, readJsonLd) => primaDonnaDecember(doc, pageUrl, config, readJsonLd).images,
+      productVideos: primaDonnaDecember
+    },
+    'sarrieri-shopify': {
+      productEvidence: (...args) => boundProductEvidence(sarrieriProduct, ...args),
+      documentGallery: (doc, config, pageUrl, readJsonLd) => sarrieriProduct(doc, pageUrl, config, readJsonLd).images,
+      productVideos: sarrieriProduct
+    },
     'vtex-br': {
       productEvidence: vtexBrProductEvidence, scope: vtexBrScope,
       documentGallery(document, config, pageUrl, readJsonLd) {
@@ -1867,7 +2063,7 @@
     productEvidenceError, shirohatoProduct, shirohatoGallery, shirohatoListingUrl,
     liseCharmelGallery,
     liseCharmelListingProducts,
-    vandeveldeProduct, vtexBrScope, vtexBrPassiveCaptchaBadge,
+    primaDonnaSameProduct, vandeveldeProduct, vtexBrScope, vtexBrPassiveCaptchaBadge,
     bravissimoProduct, listingResultTotal, bareNecessitiesProduct, bareNecessitiesGallery,
     comparableUrl, sameDocumentUrl,
     victoriasSecretImage, victoriasSecretSameProductChoice, victoriasSecretUnavailableChoice,

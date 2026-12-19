@@ -111,7 +111,7 @@
                 const error = new Error('receiver request timed out');
                 error.name = 'AbortError';
                 reject(error);
-              }, io.timeoutMs ?? 10000);
+              }, io.timeoutMs ?? (extraHeaders['X-Capture-Path']?.includes('/videos/') ? 60000 : 10000));
             })
           ]);
         } catch (error) {
@@ -142,13 +142,14 @@
     try {
       const already = await request('/v1/already', 'POST', JSON.stringify({identity: payload.identity}));
       if (already.complete === true) {
-        return {storage: 'receiver', status: 'already', captured_at: already.captured_at};
+        return {storage: 'receiver', status: 'already', captured_at: already.captured_at,
+          ...(Array.isArray(already.videos) ? {videos: already.videos, videoGaps: already.video_gaps || []} : {})};
       }
       if (io.verifyOnly === true) return {storage: 'receiver', status: 'missing'};
       let publication = null;
-      await exportProductCapture(payload, {
+      const record = await exportProductCapture(payload, {
         attemptId: io.attemptId,
-        fetchImage: io.fetchImage,
+        fetchImage: io.fetchImage, fetchVideo: io.fetchVideo,
         saveBytes: async (filename, bytes) => {
           if (filename.endsWith('/complete.json')) {
             publication = await request('/v1/completion', 'POST', JSON.stringify({
@@ -163,7 +164,8 @@
             'X-Content-SHA256': digest});
         }
       });
-      return {storage: 'receiver', status: publication.status, captured_at: publication.captured_at};
+      return {storage: 'receiver', status: publication.status, captured_at: publication.captured_at,
+        ...(payload.videos ? {videos: record.evidence.videos, videoGaps: record.evidence.video_gaps} : {})};
     } catch (error) {
       if (io.verifyOnly === true) throw error;
       if (!error.receiverTransportFailure) throw error;

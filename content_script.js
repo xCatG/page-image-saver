@@ -2438,6 +2438,8 @@ function capturePageProduct(config = null) {
 }
 
 function captureProductSeen(config, product = capturePageProduct(config)) {
+  if (config?.listing?.pagination?.type === 'cumulative')
+    return new RegExp(config.product.pathPattern).test(window.location.pathname) && !!product.product_id;
   if (config?.product?.renditionResolver === 'vandevelde-nextdata')
     return window.location.pathname.startsWith('/en-us/p/') && !!product.product_id;
   if (config?.product?.pageSelector) return !!document.querySelector(config.product.pageSelector);
@@ -2573,7 +2575,9 @@ function assertTakeoverBinding(binding, config = null) {
   if (goneReason) throw new Error(goneReason);
   const canonical = captureCanonicalUrl({forBinding: true, config});
   const sameProduct = expected => same(canonical, expected) ||
+    (config?.canonicalProductAlias && helpers.primaDonnaSameProduct(canonical, expected)) ||
     helpers.victoriasSecretSameProductChoice(canonical, expected);
+  if (binding.canonicalUrl && !same(canonical, binding.canonicalUrl)) throw new Error(prefix + 'canonical changed');
   if (!sameProduct(binding.expectedUrl) && !sameProduct(binding.documentUrl))
     throw new Error(`${prefix}canonical ${canonical} vs ${binding.expectedUrl} (document URL ${expectedLocation})`);
 }
@@ -2613,7 +2617,7 @@ async function captureCurrentProduct({manual, scopeOverride = null, binding = nu
     return {color: policy === 'url' ? captureCanonicalUrl({config}) : captureSelectedColor(product, config), gallery,
       colorConflict: !!(product.color && swatchColor && product.color !== swatchColor)};
   };
-  const url = binding?.expectedUrl || captureCanonicalUrl({config});
+  const url = binding?.canonicalUrl || binding?.expectedUrl || captureCanonicalUrl({config});
   let previous = previousCaptureStates.get(url);
   // A different row order alone is not evidence that a new color's images loaded.
   if (previous && selectedGallery && matchesSelection(previous.gallery)) {
@@ -2636,6 +2640,11 @@ async function captureCurrentProduct({manual, scopeOverride = null, binding = nu
   const images = state.gallery.map(url => globalThis.PageImageSaverHelpers.captureImageUrls(url, transform));
   const payload = {identity, captured_at: new Date().toISOString(), scope, product,
     html: capturePageHtml(), jsonld: evidence, images};
+  if (binding && config?.product?.videos) {
+    const reader = globalThis.PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos;
+    const {videos, videoGaps} = reader(document, window.location.href, config, captureJsonLd);
+    Object.assign(payload, {videos, videoGaps});
+  }
   assertTakeoverBinding(binding, config); // Guard before background image acquisition.
   const result = await new Promise((resolve, reject) => chrome.runtime.sendMessage(
     {action: 'captureProductLocal', payload, runBinding: binding, autoPageLoad}, response => {
@@ -2820,6 +2829,7 @@ async function inspectTakeoverPage(config, mode = 'capture', expect = null, chal
       product.category || takeoverCategory();
     return {kind: 'product', url: window.location.href, documentId: takeoverDocumentId,
       product: {...product, category}, colorLinks,
+      ...(config.canonicalProductAlias ? {canonicalUrl: captureCanonicalUrl({config})} : {}),
       imageCount: captureGallery(config, 'site').length};
   }
   if (expect === 'product')

@@ -867,8 +867,8 @@ for (const phase of ['inspection', 'capture']) test(`unavailable choices at ${ph
 });
 
 test('PDP-only VDV config previews products but refuses unevidenced listing discovery', async () => {
-  const config = require('../site_config/www.primadonna.com.json');
-  const url = 'https://www.primadonna.com/en-us/p/primadonna-bra-0163490WBL';
+  const config = require('../site_config/www.mariejo.com.json');
+  const url = 'https://www.mariejo.com/en-us/p/mariejo-bra-0163490WBL';
   const r=rig({});
   const run=await r.runner().preview(config,{kind:'product',url,product:{name:'Bra'},colorLinks:[],imageCount:3});
   assert.equal(run.previews[0].imageCount,3);
@@ -1249,4 +1249,48 @@ test('Ewa fixed queues skip a PDP with swim category evidence before capture', a
   await run.runner().tick();
   assert.equal(run.memory.run.products[0].status, 'excluded');
   assert.deepEqual(run.captureCalls, []);
+});
+
+test('cumulative lingerie discovery requires a loaded consecutive page adding zero URLs', async () => {
+  const config = require('../site_config/sarrieri.com.json');
+  const base = 'https://sarrieri.com/en-us/collections/lingerie';
+  const urls = [base, base + '?page=2', base + '?page=3', base + '?page=4'];
+  const products = ['https://sarrieri.com/en-us/products/bra-cream', 'https://sarrieri.com/en-us/products/bra-blue'];
+  const listing = (index, count) => ({kind: 'listing', url: urls[index], products: products.slice(0, count),
+    next: urls[index + 1], end: {type: 'no-new-products', current: index + 1}});
+  const pages = {[urls[0]]: listing(0, 1), [urls[1]]: listing(1, 2), [urls[2]]: listing(2, 2)};
+  const r = rig(pages);
+  await r.runner().preview(config, pages[urls[0]], 'discovery');
+  await r.runner().start();
+  for (let i=0; i<4; i++) { await r.runner().tick(); r.advance(12000); }
+  const report = exportTakeoverReport(r.memory.run);
+  assert.equal(report.status, 'complete');
+  assert.deepEqual(r.visits, urls.slice(0,3));
+  assert.deepEqual(report.totals, {listing_pages: 3, product_urls: 2});
+  assert.deepEqual(report.listings[2].end_check, {observed: {type: 'no-new-products', current: 3,
+    new_products: 0, product_count: 2}, passed: true});
+  const mid = rig(pages);
+  await mid.runner().preview(config, pages[urls[1]], 'discovery');
+  await mid.runner().start(); await mid.runner().tick();
+  assert.equal(mid.memory.run.status, 'discovery_incomplete');
+});
+
+test('Prima Donna aliases bind the full colour ID to canonical completion and report video gaps', async () => {
+  const config = require('../site_config/www.primadonna.com.json');
+  const alias = 'https://www.primadonna.com/en-us/p/primadonna-bras-black-0161811ZWA';
+  const canonicalUrl = 'https://www.primadonna.com/en-us/p/primadonna-full-cup-bra-black-0161811ZWA';
+  const gap = {provider: 'brightcove', video_id: '123', reason: 'no direct MP4'};
+  const r = rig({[alias]: {kind:'product', url: canonicalUrl, canonicalUrl,
+    product: {name: 'Bra', color: 'black', category: 'lingerie / bra'}}},
+    {[alias]: {storage:'receiver', status:'published', identity:{domain:config.domain,
+      product_url:canonicalUrl, color_key:'url', selected_color:'black'}, videos:[], videoGaps:[gap]}});
+  const source = {sha256:'a'.repeat(64),report:{schema_version:1,format:'page-image-saver-discovery/v1',
+    mode:'discovery',site:config.domain,listings:[{url:alias,final_url:alias,products:[{url:alias}]}]}};
+  await r.runner().importDiscovery(config, [source]);
+  await r.runner().start(); await r.runner().tick(); r.advance(12000); await r.runner().tick();
+  assert.equal(r.captureCalls[0].binding.canonicalUrl, canonicalUrl);
+  assert.equal(r.memory.run.products[0].identity.product_url, canonicalUrl);
+  assert.equal(r.memory.run.status, 'finished_with_gaps');
+  assert.equal(summarizeTakeover(r.memory.run).productsCaptured, 1);
+  assert.equal(summarizeTakeover(r.memory.run).videoGaps, 1);
 });

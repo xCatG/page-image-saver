@@ -56,3 +56,6 @@ elsewhere.
 ```bash
 uv run --offline --with playwright --with pillow python tests/headed_takeover_browser.py -v
 ```
+
+Prima Donna and I.D. Sarrieri have a site-specific
+[owner-browser smoke and discovery recipe](sites/pd-sarrieri.md).

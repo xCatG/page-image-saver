@@ -2,7 +2,7 @@
  * same state machine can be exercised without a vendor or receiver connection. */
 (function(root) {
   'use strict';
-  const {comparableUrl, sameDocumentUrl, siteHooks, SITE_HOSTS} = root.PageImageSaverHelpers || require('./extension_helpers.js');
+  const {comparableUrl, sameDocumentUrl, primaDonnaSameProduct, siteHooks, SITE_HOSTS} = root.PageImageSaverHelpers || require('./extension_helpers.js');
   const KEY_VERSION = 1;
   const MAX_LISTINGS = 1000;
   const MAX_PRODUCTS = 10000;
@@ -54,7 +54,8 @@
     return identity?.domain === run.domain && identity.color_key === policy &&
       (policy === 'url' || typeof identity.selected_color === 'string' && identity.selected_color.trim() &&
         (selectedColor === undefined || identity.selected_color === selectedColor)) &&
-      sameDocumentUrl(canonical(identity.product_url, run.domain), url);
+      (sameDocumentUrl(canonical(identity.product_url, run.domain), url) ||
+        run.config.canonicalProductAlias && primaDonnaSameProduct(identity.product_url, url));
   }
 
   const scopeByDomain = new Map([
@@ -118,6 +119,8 @@
       failed: products.filter(item => item.status === 'failed').length,
       pending: products.filter(item => item.status === 'pending').length,
       ...(run?.mode === 'capture-discovery' ? {skipped: products.filter(item => item.status === 'skipped' && item.captureStatus !== 'gone').length} : {}),
+      ...(run?.config?.product?.videos ? {videosCaptured: products.reduce((sum, item) => sum + (item.videos?.length || 0), 0),
+        videoGaps: products.reduce((sum, item) => sum + (item.videoGaps?.length || 0), 0)} : {}),
       exportedUnverified: products.filter(item => item.status === 'failed' && item.reason === 'exported_unverified').length};
   }
 
@@ -130,7 +133,8 @@
       extension_version: context.extensionVersion || null,
       site: run.domain, locale: run.locale || null, pacing: pacingFor(run.config),
       selectors: {productLinkSelector: run.config.listing.productLinkSelector,
-        nextSelector: run.config.listing.pagination.nextSelector,
+        nextSelector: run.config.listing.pagination.nextSelector || null,
+        ...(run.config.listing.pagination.type === 'cumulative' ? {pagination: run.config.listing.pagination} : {}),
         endCheck: run.config.listing.endCheck || null},
       ...(run.listingSeeds ? {seeds: run.listingSeeds, seed_file_sha256: run.seedFileSha256} : {}),
       listings: run.listings.visited.map(row => ({url: row.url, final_url: row.final_url,
@@ -150,6 +154,9 @@
     const expected = config.listing?.endCheck;
     const observed = page.end;
     if (!expected || !observed || observed.type !== expected.type) return false;
+    if (expected.type === 'no-new-products') return observed.current > 1 &&
+      visited.length === observed.current && visited.every((entry, index) => entry.end?.current === index + 1) &&
+      observed.new_products === 0 && productCount > 0;
     if (expected.type === 'explicit') return observed.present === true;
     if (expected.type === 'page-count') return Number.isSafeInteger(observed.total) &&
       observed.total > 0 && visited.length === observed.total &&
@@ -189,7 +196,7 @@
       if (config?.listing?.enabled === false && (mode === 'discovery' || page?.kind !== 'product'))
         throw new Error('Discovery needs saved listing evidence for pagination and totals');
       if (!config?.domain || (config.listing?.enabled !== false &&
-          (!config.listing?.productLinkSelector || !config.listing?.pagination?.nextSelector)))
+          (!config.listing?.productLinkSelector || !config.listing?.pagination?.nextSelector && config.listing?.pagination?.type !== 'cumulative')))
         throw new Error('site needs explicit listing selectors');
       if (mode === 'capture' && config.colorVariantStrategy !== 'separate-url')
         throw new Error('take-over currently requires separate-URL color identity');
@@ -389,10 +396,10 @@
       const listingUrl = run.listings.queue[0];
       const item = !listingUrl && run.mode !== 'discovery' ? run.products.find(row => row.status === 'pending') : null;
       if (!listingUrl && !item) {
-        run.status = run.listings.discoveryComplete && !run.products.some(row => row.status === 'failed') ?
+        run.status = run.listings.discoveryComplete && !run.products.some(row => row.status === 'failed' || row.videoGaps?.length) ?
           'complete' : 'finished_with_gaps';
         run.reason = run.status === 'complete' ? null :
-          run.listings.discoveryReason || 'unverified or failed products remain';
+          run.listings.discoveryReason || (run.products.some(row => row.videoGaps?.length) ? 'video gaps remain' : 'unverified or failed products remain');
         run.current = null;
         await save(run);
         await io.clearAlarm?.();
@@ -410,8 +417,10 @@
         }
         const afterVerification = await read();
         if (afterVerification?.status !== 'running' || afterVerification.generation !== run.generation) return afterVerification;
-        if (verification?.storage === 'receiver' && verification.status === 'already') {
+        if (verification?.storage === 'receiver' && verification.status === 'already' && !run.config.canonicalProductAlias) {
           item.status = 'skipped'; item.identity = identity; item.captureStatus = 'already'; delete item.reason;
+          if (verification.videos) item.videos = verification.videos;
+          if (verification.videoGaps) item.videoGaps = verification.videoGaps;
           run.consecutiveFailures = 0;
           item.verifiedIdentity = identityStamp(identity);
           run.current = null;
@@ -440,6 +449,7 @@
       let deadProductReason = null;
       let gone = false;
       let queryEquivalent = false;
+      let aliasEquivalent = false;
       if (item && page?.status >= 400) {
         gone = [404, 410].includes(page.status);
         if (gone) deadProductReason = `gone: HTTP ${page.status}`;
@@ -449,9 +459,11 @@
       } else if (item && page?.url) {
         try {
           const actual = canonical(page.url, run.domain);
-          queryEquivalent = run.mode === 'capture-discovery' && addedQueryOnly(actual, url);
+          aliasEquivalent = !!(run.config.canonicalProductAlias && page.kind === 'product' &&
+            primaDonnaSameProduct(page.canonicalUrl, url) && primaDonnaSameProduct(actual, url));
+          queryEquivalent = aliasEquivalent || run.mode === 'capture-discovery' && addedQueryOnly(actual, url);
           // Preserve same-product query/canonical rules. Only another product path is gone.
-          if (page.kind === 'product' && productPath(actual) !== productPath(url)) {
+          if (page.kind === 'product' && !aliasEquivalent && productPath(actual) !== productPath(url)) {
             gone = true;
             deadProductReason = `gone: redirected to ${page.url}`;
           } else if (run.mode === 'capture-discovery' && !queryEquivalent) {
@@ -548,6 +560,16 @@
           ? run.listings.visited.filter(row => row.seed === run.listings.activeSeed) : run.listings.visited;
         const categoryCount = run.listingSeeds
           ? new Set(categoryPages.flatMap(row => row.products.map(product => product.url))).size : run.products.length;
+        if (run.config.listing.endCheck?.type === 'no-new-products') {
+          const prior = new Set(categoryPages.slice(0, -1).flatMap(row => row.urls || []));
+          listing.urls = found;
+          const newCount = found.filter(link => !prior.has(link)).length;
+          listing.end = {...page.end, new_products: newCount, product_count: new Set([...prior, ...found]).size};
+          page.end = listing.end;
+          if (page.end.current !== categoryPages.length)
+            return interrupt(run, 'discovery_incomplete', 'cumulative listing pages must be visited consecutively from page one');
+          if (newCount === 0 && prior.size) next = null;
+        }
         const endPassed = !next && endCheckPasses(run.config, page, categoryPages, categoryCount);
         if (run.mode === 'discovery') {
           listing.next_url = next;
@@ -596,21 +618,30 @@
             }
             const binding = {generation: run.generation, tabId: page.tabId,
               documentId: page.documentId, expectedUrl: url};
+            if (aliasEquivalent) binding.canonicalUrl = page.canonicalUrl;
             if (queryEquivalent && !sameDocumentUrl(canonical(page.url, run.domain), url)) binding.documentUrl = canonical(page.url, run.domain);
             if (captureColorPolicy(run.config) === 'color') binding.selectedColor = page.product.color || null;
             run.current.binding = binding;
             await save(run); // Bind this document before any image acquisition.
             const result = await io.capture(url, scope, binding);
-            if (!captureIdentityMatches(result.identity, run, url, page.product.color || null)) {
+            if (!captureIdentityMatches(result.identity, run, url, page.product.color || null) ||
+                binding.canonicalUrl && !sameDocumentUrl(result.identity.product_url, binding.canonicalUrl)) {
               return interrupt(run, 'paused', `capture identity does not match queued URL at ${url}`);
             }
             if (result.storage === 'receiver' && ['published', 'reused', 'already'].includes(result.status)) {
               item.status = run.mode === 'capture-discovery' && result.status === 'already' ? 'skipped' : 'captured';
               item.captureStatus = result.status; delete item.reason;
               item.identity = result.identity;
+              if (result.videos) item.videos = result.videos;
+              if (result.videoGaps) item.videoGaps = result.videoGaps;
+              if (result.status !== 'already' && item.videoGaps?.some(gap => /\b(403|429|captcha|challenge)\b/i.test(gap.reason))) {
+                item.verifiedIdentity = identityStamp(result.identity);
+                return interrupt(run, 'paused', 'video request denied; images preserved');
+              }
               item.verifiedIdentity = identityStamp(result.identity);
             } else if (result.storage === 'downloads') {
               item.status = 'failed'; item.reason = 'exported_unverified';
+              if (result.record?.evidence?.video_gaps) item.videoGaps = result.record.evidence.video_gaps;
             } else { throw new Error('invalid capture result'); }
           } catch (error) {
             const reason = String(error?.message || error);

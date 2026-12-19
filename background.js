@@ -119,6 +119,7 @@ async function readTakeoverBinding(binding) {
       run.current.url !== binding.expectedUrl ||
       run.current.binding?.documentId !== binding.documentId ||
       run.current.binding?.documentUrl !== binding.documentUrl ||
+      run.current.binding?.canonicalUrl !== binding.canonicalUrl ||
       run.current.binding.tabId !== binding.tabId ||
       run.current.binding.selectedColor !== binding.selectedColor) {
     throw new Error('take-over run/tab binding changed');
@@ -429,10 +430,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return {bytes, contentType: response.headers?.get?.('content-type') || null,
       fetched_url: response.url};
   };
+  const fetchVideo = async url => {
+    await assertCaptureAuthority();
+    const response = await fetch(url, {credentials: 'include', redirect: 'error', signal: AbortSignal.timeout(60000)});
+    if (!response.ok) throw new Error(`video HTTP ${response.status}: ${url}`);
+    if (Number(response.headers.get('content-length')) > 128 * 1024 * 1024) throw new Error('video exceeds byte limit');
+    const reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+      while (true) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > 128 * 1024 * 1024) throw new Error('video exceeds byte limit');
+        chunks.push(value);
+      }
+    } finally { await reader.cancel(); }
+    const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
+    const prefix = new TextDecoder().decode(bytes.subarray(0, 8192)).trimStart();
+    if (prefix.startsWith('<') && /captcha|access denied|challenge-platform|verify you are human/i.test(prefix))
+      throw new Error('video challenge response');
+    return {bytes};
+  };
   const download = async () => {
     await assertCaptureAuthority();
     return helpers.exportProductCapture(message.payload, {
-      fetchImage,
+      fetchImage, fetchVideo,
       saveBytes: async (filename, bytes) => {
         const dataUrl = await blobToDataUrl(new Blob([bytes], {type: 'application/octet-stream'}));
         await assertCaptureAuthority();
@@ -451,7 +475,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const run = await assertCaptureAuthority();
     if (binding) {
       if (!globalThis.PageImageSaverTakeover.captureIdentityMatches(
-        message.payload?.identity, run, binding.expectedUrl, binding.selectedColor ?? null)) {
+        message.payload?.identity, run, binding.expectedUrl, binding.selectedColor ?? null) ||
+          binding.canonicalUrl && !takeoverSameUrl(message.payload.identity.product_url, binding.canonicalUrl)) {
         throw new Error('take-over capture sender or identity mismatch');
       }
       if (CONFIG.receiver?.enabled !== true && run.mode !== 'capture-discovery')
@@ -465,7 +490,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (binding && url.endsWith('/v1/completion')) trackTakeoverPublication(save);
           return fetch(url, options);
         },
-        fetchImage, download
+        fetchImage, fetchVideo, download
       })
       : download().then(record => ({storage: 'downloads', status: 'published', record}));
   })();
