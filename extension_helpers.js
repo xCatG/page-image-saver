@@ -1943,7 +1943,7 @@
     const hero = primaryMediaUrl(doc.querySelector('meta[property="og:image"]')?.content, canonical, pattern);
     const distinctRendered = [...new Set(rendered)];
     const matches = distinctRendered.filter(url => imageKeys.has(url));
-    if (distinctRendered[0] !== mediaKey(hero) || matches.length < Math.min(2, imageKeys.size))
+    if (!distinctRendered.includes(mediaKey(hero)) || matches.length < Math.min(2, imageKeys.size))
       fail('rendered gallery does not match ProductGroup and canonical hero');
     const otherColors = new Set(group.hasVariant.filter(item => item.productID !== id).flatMap(variantMediaKeys));
     const boundImages = [...new Set([hero, ...images])];

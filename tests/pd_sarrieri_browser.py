@@ -193,6 +193,33 @@ class SavedPages(unittest.TestCase):
                 self.assertTrue(result["connected"])
                 self.assertFalse(result["disabled"])
 
+    def test_prima_donna_hero_second_preserves_gallery(self):
+        row = next(r for r in ROWS if r.get("id") == "0161811ZWA")
+        page, config = self.open(row)
+        original = page.evaluate("config => captureGallery(config, 'site')", config)
+        page.evaluate("""() => {
+          const gallery = document.querySelector('[data-sentry-element="ProductImagesContainer"]');
+          const [first, second] = gallery.querySelectorAll('img[srcset]');
+          second.after(first);
+        }""")
+        result = page.evaluate("config => inspectTakeoverPage(config, 'capture', 'product')", config)
+        self.assertEqual(result["product"]["product_id"], row["id"])
+        self.assertEqual(page.evaluate("config => captureGallery(config, 'site')", config), original)
+
+    def test_prima_donna_missing_rendered_hero_is_rejected(self):
+        row = next(r for r in ROWS if r.get("id") == "0161811ZWA")
+        page, config = self.open(row)
+        page.evaluate("""() => {
+          const gallery = document.querySelector('[data-sentry-element="ProductImagesContainer"]');
+          const hero = document.querySelector('meta[property="og:image"]').content;
+          for (const img of gallery.querySelectorAll('img[srcset]')) {
+            const url = new URL(img.getAttribute('srcset').trim().split(/\\s+/)[0]);
+            if (url.pathname === new URL(hero).pathname) img.remove();
+          }
+        }""")
+        with self.assertRaisesRegex(Exception, "rendered gallery does not match"):
+            page.evaluate("config => PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos(document, location.href, config, captureJsonLd)", config)
+
     def test_prima_donna_mixed_gallery_is_rejected_or_unbound(self):
         row = next(r for r in ROWS if r.get("id") == "0141886ZWA")
         page, config = self.open(row)
