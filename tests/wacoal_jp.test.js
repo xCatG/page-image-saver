@@ -100,7 +100,7 @@ test('content listing inspector applies config URL, next-page and count hooks',a
    capturePageProduct:()=>null,captureProductSeen:()=>false,takeoverDocumentId:'fixture',PageImageSaverHelpers:h};
  sandbox.globalThis=sandbox;
  const source=fs.readFileSync(require.resolve('../content_script.js'),'utf8');
- vm.runInNewContext(source.slice(source.indexOf('async function inspectTakeoverPage('),source.indexOf('// A site must be explicitly enabled')),sandbox);
+ vm.runInNewContext(source.slice(source.indexOf('function takeoverChallengePresent('),source.indexOf('// A site must be explicitly enabled')),sandbox);
  const result=await sandbox.inspectTakeoverPage({...config,domain:'fixture.example'},'discovery');
  assert.deepEqual(Array.from(result.products),[row.url]);
  assert.equal(result.next,'https://store.wacoal.jp/disp/001300300110/?start=40');

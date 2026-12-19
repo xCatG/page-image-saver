@@ -2,7 +2,7 @@
  * same state machine can be exercised without a vendor or receiver connection. */
 (function(root) {
   'use strict';
-  const {comparableUrl, sameDocumentUrl, siteHooks, SITE_HOSTS} = root.PageImageSaverHelpers || require('./extension_helpers.js');
+  const {comparableUrl, sameDocumentUrl, primaDonnaSameProduct, videoHostDenied, siteHooks, SITE_HOSTS} = root.PageImageSaverHelpers || require('./extension_helpers.js');
   const KEY_VERSION = 1;
   const MAX_LISTINGS = 1000;
   const MAX_PRODUCTS = 10000;
@@ -54,7 +54,8 @@
     return identity?.domain === run.domain && identity.color_key === policy &&
       (policy === 'url' || typeof identity.selected_color === 'string' && identity.selected_color.trim() &&
         (selectedColor === undefined || identity.selected_color === selectedColor)) &&
-      sameDocumentUrl(canonical(identity.product_url, run.domain), url);
+      (sameDocumentUrl(canonical(identity.product_url, run.domain), url) ||
+        run.config.canonicalProductAlias && primaDonnaSameProduct(identity.product_url, url));
   }
 
   const scopeByDomain = new Map([
@@ -107,6 +108,11 @@
     return {decision: 'review', reason: 'insufficient product/category evidence'};
   }
 
+  function unknownVideoCoverage(row, config) {
+    return !!(config?.product?.videos && ['captured', 'skipped'].includes(row.status) &&
+      row.captureStatus !== 'gone' && (row.videoCoverage === 'unknown' || !Array.isArray(row.videos)));
+  }
+
   function summarizeTakeover(run) {
     const products = run?.products || [];
     const captured = products.filter(item => item.status === 'captured').length;
@@ -118,6 +124,9 @@
       failed: products.filter(item => item.status === 'failed').length,
       pending: products.filter(item => item.status === 'pending').length,
       ...(run?.mode === 'capture-discovery' ? {skipped: products.filter(item => item.status === 'skipped' && item.captureStatus !== 'gone').length} : {}),
+      ...(run?.config?.product?.videos ? {videosCaptured: products.reduce((sum, item) => sum + (item.videos?.length || 0), 0),
+        videoGaps: products.reduce((sum, item) => sum + (item.videoGaps?.length || 0), 0),
+        videoCoverageUnknown: products.filter(item => unknownVideoCoverage(item, run.config)).length} : {}),
       exportedUnverified: products.filter(item => item.status === 'failed' && item.reason === 'exported_unverified').length};
   }
 
@@ -130,7 +139,8 @@
       extension_version: context.extensionVersion || null,
       site: run.domain, locale: run.locale || null, pacing: pacingFor(run.config),
       selectors: {productLinkSelector: run.config.listing.productLinkSelector,
-        nextSelector: run.config.listing.pagination.nextSelector,
+        nextSelector: run.config.listing.pagination.nextSelector || null,
+        ...(run.config.listing.pagination.type === 'cumulative' ? {pagination: run.config.listing.pagination} : {}),
         endCheck: run.config.listing.endCheck || null},
       ...(run.listingSeeds ? {seeds: run.listingSeeds, seed_file_sha256: run.seedFileSha256} : {}),
       listings: run.listings.visited.map(row => ({url: row.url, final_url: row.final_url,
@@ -149,7 +159,11 @@
   function endCheckPasses(config, page, visited, productCount) {
     const expected = config.listing?.endCheck;
     const observed = page.end;
-    if (!expected || !observed || observed.type !== expected.type) return false;
+    if (!expected || !observed) return false;
+    if (['cumulative-grid', 'no-new-products'].includes(expected.type)) return observed.type === 'cumulative-grid' && observed.current >= 1 &&
+      visited.length === observed.current && visited.every((entry, index) => entry.end?.current === index + 1 && entry.end?.settled === true) &&
+      observed.settled === true && observed.terminal === true && productCount > 0;
+    if (observed.type !== expected.type) return false;
     if (expected.type === 'explicit') return observed.present === true;
     if (expected.type === 'page-count') return Number.isSafeInteger(observed.total) &&
       observed.total > 0 && visited.length === observed.total &&
@@ -189,7 +203,7 @@
       if (config?.listing?.enabled === false && (mode === 'discovery' || page?.kind !== 'product'))
         throw new Error('Discovery needs saved listing evidence for pagination and totals');
       if (!config?.domain || (config.listing?.enabled !== false &&
-          (!config.listing?.productLinkSelector || !config.listing?.pagination?.nextSelector)))
+          (!config.listing?.productLinkSelector || !config.listing?.pagination?.nextSelector && config.listing?.pagination?.type !== 'cumulative')))
         throw new Error('site needs explicit listing selectors');
       if (mode === 'capture' && config.colorVariantStrategy !== 'separate-url')
         throw new Error('take-over currently requires separate-URL color identity');
@@ -336,6 +350,8 @@
       const run = await read();
       if (!run || run.status !== 'running') return run;
       try {
+        const denial = await io.listingDenial?.(run);
+        if (denial) return interrupt(run, 'paused', denial.reason);
         io.checkReceiver?.(run.mode);
       } catch (error) {
         return interrupt(run, 'paused', String(error?.message || error));
@@ -386,13 +402,15 @@
       if (Number.isFinite(run.nextNavigationAt) && io.now() < run.nextNavigationAt) {
         await io.alarm(run.nextNavigationAt); return run;
       }
+      const lateDenial = await io.listingDenial?.(run);
+      if (lateDenial) return interrupt(run, 'paused', lateDenial.reason);
       const listingUrl = run.listings.queue[0];
       const item = !listingUrl && run.mode !== 'discovery' ? run.products.find(row => row.status === 'pending') : null;
       if (!listingUrl && !item) {
-        run.status = run.listings.discoveryComplete && !run.products.some(row => row.status === 'failed') ?
+        run.status = run.listings.discoveryComplete && !run.products.some(row => row.status === 'failed' || row.videoGaps?.length || unknownVideoCoverage(row, run.config)) ?
           'complete' : 'finished_with_gaps';
         run.reason = run.status === 'complete' ? null :
-          run.listings.discoveryReason || 'unverified or failed products remain';
+          run.listings.discoveryReason || (run.products.some(row => row.videoGaps?.length || unknownVideoCoverage(row, run.config)) ? 'video gaps or unknown coverage remain' : 'unverified or failed products remain');
         run.current = null;
         await save(run);
         await io.clearAlarm?.();
@@ -410,8 +428,12 @@
         }
         const afterVerification = await read();
         if (afterVerification?.status !== 'running' || afterVerification.generation !== run.generation) return afterVerification;
-        if (verification?.storage === 'receiver' && verification.status === 'already') {
+        if (verification?.storage === 'receiver' && verification.status === 'already' && !run.config.canonicalProductAlias) {
           item.status = 'skipped'; item.identity = identity; item.captureStatus = 'already'; delete item.reason;
+          if (Array.isArray(verification.videos)) { item.videos = verification.videos; delete item.videoCoverage; }
+          else if (run.config.product?.videos) delete item.videos;
+          if (verification.videoGaps) item.videoGaps = verification.videoGaps;
+          if (unknownVideoCoverage(item, run.config)) item.videoCoverage = 'unknown';
           run.consecutiveFailures = 0;
           item.verifiedIdentity = identityStamp(identity);
           run.current = null;
@@ -433,6 +455,8 @@
         diagnostic: error?.diagnostic}; }
       const afterLoad = await read();
       if (afterLoad?.status !== 'running' || afterLoad.generation !== run.generation) return afterLoad;
+      const loadDenial = await io.listingDenial?.(run);
+      if (loadDenial) return interrupt(run, 'paused', loadDenial.reason);
       if (page?.status === 403 || page?.status === 429 || page?.kind === 'challenge' ||
           /\b(403|429|captcha|challenge)\b/i.test(page?.error || '')) {
         return interrupt(run, 'paused', `${page?.error || `challenge or HTTP ${page?.status || 'unknown'}`} at ${url}`);
@@ -440,6 +464,7 @@
       let deadProductReason = null;
       let gone = false;
       let queryEquivalent = false;
+      let aliasEquivalent = false;
       if (item && page?.status >= 400) {
         gone = [404, 410].includes(page.status);
         if (gone) deadProductReason = `gone: HTTP ${page.status}`;
@@ -449,9 +474,11 @@
       } else if (item && page?.url) {
         try {
           const actual = canonical(page.url, run.domain);
-          queryEquivalent = run.mode === 'capture-discovery' && addedQueryOnly(actual, url);
+          aliasEquivalent = !!(run.config.canonicalProductAlias && page.kind === 'product' &&
+            primaDonnaSameProduct(page.canonicalUrl, url) && primaDonnaSameProduct(actual, url));
+          queryEquivalent = aliasEquivalent || run.mode === 'capture-discovery' && addedQueryOnly(actual, url);
           // Preserve same-product query/canonical rules. Only another product path is gone.
-          if (page.kind === 'product' && productPath(actual) !== productPath(url)) {
+          if (page.kind === 'product' && !aliasEquivalent && productPath(actual) !== productPath(url)) {
             gone = true;
             deadProductReason = `gone: redirected to ${page.url}`;
           } else if (run.mode === 'capture-discovery' && !queryEquivalent) {
@@ -484,6 +511,8 @@
         return run;
       }
       if (!page || page.status === 0 || page.status >= 400 || !['listing', 'product'].includes(page.kind)) {
+        if (listingUrl && run.config.listing?.pagination?.type === 'cumulative')
+          return interrupt(run, 'discovery_incomplete', `cumulative listing load failed at ${url}: ${page?.error || page?.status || 'missing page'}`);
         const reason = page?.error || `HTTP ${page?.status ?? 'unknown'}; page kind ${page?.kind || 'missing'}`;
         run.loadFailures[url] = (run.loadFailures[url] || 0) + 1;
         run.lastLoadError = {url, reason, attempts: run.loadFailures[url]};
@@ -519,7 +548,7 @@
         try { found = [...new Set(page.products.map(link => canonical(link, run.domain)))]; }
         catch (_) { return interrupt(run, 'paused', `listing structure mismatch at ${url}`); }
         if (!found.length && page.filteredEmpty !== true) {
-          if (!run.listings.visited.length)
+          if (!run.listings.visited.length && run.config.listing?.pagination?.type !== 'cumulative')
             return interrupt(run, 'paused', `product-link selector found no products on first listing: ${url}`);
           return interrupt(run, 'discovery_incomplete', `listing structure mismatch at ${url}`);
         }
@@ -529,6 +558,9 @@
           return interrupt(run, 'discovery_incomplete', 'catalog safety bound reached');
         run.listings.queue.shift();
         const listing = {url, found: found.length, end: page.end || null};
+        if (run.config.listing?.pagination?.type === 'cumulative') {
+          listing.documentId = page.documentId; listing.next_url = page.next || null;
+        }
         if (run.listingSeeds) listing.seed = run.listings.activeSeed;
         if (run.mode === 'discovery') Object.assign(listing, {
           final_url: page.url, next_url: page.next || null, endPassed: false,
@@ -548,6 +580,20 @@
           ? run.listings.visited.filter(row => row.seed === run.listings.activeSeed) : run.listings.visited;
         const categoryCount = run.listingSeeds
           ? new Set(categoryPages.flatMap(row => row.products.map(product => product.url))).size : run.products.length;
+        if (['cumulative-grid', 'no-new-products'].includes(run.config.listing.endCheck?.type)) {
+          const prior = new Set(categoryPages.slice(0, -1).flatMap(row => row.urls || []));
+          listing.urls = found;
+          const newCount = found.filter(link => !prior.has(link)).length;
+          listing.end = {...page.end, new_products: newCount, product_count: new Set([...prior, ...found]).size};
+          page.end = listing.end;
+          if (page.end.current !== categoryPages.length || page.end.settled !== true ||
+              [...prior].some(link => !found.includes(link)) ||
+              (newCount === 0 && !page.end.terminal))
+            return interrupt(run, 'discovery_incomplete', page.end.reason ||
+              'cumulative listing grid was incomplete, stale or lost previously seen products');
+          if (page.end.terminal) next = null;
+          else if (!next) return interrupt(run, 'discovery_incomplete', 'cumulative listing next page missing');
+        }
         const endPassed = !next && endCheckPasses(run.config, page, categoryPages, categoryCount);
         if (run.mode === 'discovery') {
           listing.next_url = next;
@@ -596,22 +642,39 @@
             }
             const binding = {generation: run.generation, tabId: page.tabId,
               documentId: page.documentId, expectedUrl: url};
+            if (aliasEquivalent) binding.canonicalUrl = page.canonicalUrl;
             if (queryEquivalent && !sameDocumentUrl(canonical(page.url, run.domain), url)) binding.documentUrl = canonical(page.url, run.domain);
             if (captureColorPolicy(run.config) === 'color') binding.selectedColor = page.product.color || null;
             run.current.binding = binding;
             await save(run); // Bind this document before any image acquisition.
             const result = await io.capture(url, scope, binding);
-            if (!captureIdentityMatches(result.identity, run, url, page.product.color || null)) {
+            if (!captureIdentityMatches(result.identity, run, url, page.product.color || null) ||
+                binding.canonicalUrl && !sameDocumentUrl(result.identity.product_url, binding.canonicalUrl)) {
               return interrupt(run, 'paused', `capture identity does not match queued URL at ${url}`);
             }
+            const denied = result.status !== 'already' && videoHostDenied(result);
             if (result.storage === 'receiver' && ['published', 'reused', 'already'].includes(result.status)) {
               item.status = run.mode === 'capture-discovery' && result.status === 'already' ? 'skipped' : 'captured';
               item.captureStatus = result.status; delete item.reason;
               item.identity = result.identity;
+              if (Array.isArray(result.videos)) { item.videos = result.videos; delete item.videoCoverage; }
+              else if (run.config.product?.videos) delete item.videos;
+              if (result.videoGaps) item.videoGaps = result.videoGaps;
+              if (unknownVideoCoverage(item, run.config)) item.videoCoverage = 'unknown';
               item.verifiedIdentity = identityStamp(result.identity);
-            } else if (result.storage === 'downloads') {
-              item.status = 'failed'; item.reason = 'exported_unverified';
+            } else if (result.storage === 'downloads' || denied && result.status === 'incomplete') {
+              item.status = 'failed'; item.reason = result.reason || 'exported_unverified';
+              if (result.record?.evidence?.video_gaps) item.videoGaps = result.record.evidence.video_gaps;
+              if (result.status === 'incomplete' && result.bundle) {
+                item.incompleteBundle = result.bundle;
+                item.identity = result.identity;
+              }
             } else { throw new Error('invalid capture result'); }
+            if (denied) {
+              item.hostDenial = true;
+              return interrupt(run, 'paused', result.status === 'incomplete' ? result.reason || 'video host denial; incomplete evidence' :
+                'video request denied; images preserved');
+            }
           } catch (error) {
             const reason = String(error?.message || error);
             if (/\b(403|429|captcha|challenge)\b/i.test(reason)) return interrupt(run, 'paused', reason);

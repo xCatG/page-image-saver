@@ -867,8 +867,8 @@ for (const phase of ['inspection', 'capture']) test(`unavailable choices at ${ph
 });
 
 test('PDP-only VDV config previews products but refuses unevidenced listing discovery', async () => {
-  const config = require('../site_config/www.primadonna.com.json');
-  const url = 'https://www.primadonna.com/en-us/p/primadonna-bra-0163490WBL';
+  const config = require('../site_config/www.mariejo.com.json');
+  const url = 'https://www.mariejo.com/en-us/p/mariejo-bra-0163490WBL';
   const r=rig({});
   const run=await r.runner().preview(config,{kind:'product',url,product:{name:'Bra'},colorLinks:[],imageCount:3});
   assert.equal(run.previews[0].imageCount,3);
@@ -1249,4 +1249,233 @@ test('Ewa fixed queues skip a PDP with swim category evidence before capture', a
   await run.runner().tick();
   assert.equal(run.memory.run.products[0].status, 'excluded');
   assert.deepEqual(run.captureCalls, []);
+});
+
+test('cumulative lingerie discovery requires consecutive verified grids and an explicit terminal control', async () => {
+  const config = require('../site_config/sarrieri.com.json');
+  const base = 'https://sarrieri.com/en-us/collections/lingerie';
+  const urls = [base, base + '?page=2', base + '?page=3', base + '?page=4'];
+  const products = ['https://sarrieri.com/en-us/products/bra-cream', 'https://sarrieri.com/en-us/products/bra-blue'];
+  const listing = (index, count) => ({kind: 'listing', url: urls[index], products: products.slice(0, count),
+    next: index === 2 ? null : urls[index + 1], end: {type: 'cumulative-grid', current: index + 1, settled: true, terminal: index === 2}});
+  const pages = {[urls[0]]: listing(0, 1), [urls[1]]: listing(1, 2), [urls[2]]: listing(2, 2)};
+  const r = rig(pages);
+  await r.runner().preview(config, pages[urls[0]], 'discovery');
+  await r.runner().start();
+  for (let i=0; i<4; i++) { await r.runner().tick(); r.advance(12000); }
+  const report = exportTakeoverReport(r.memory.run);
+  assert.equal(report.status, 'complete');
+  assert.deepEqual(r.visits, urls.slice(0,3));
+  assert.deepEqual(report.totals, {listing_pages: 3, product_urls: 2});
+  assert.deepEqual(report.listings[2].end_check, {observed: {type: 'cumulative-grid', current: 3,
+    settled: true, terminal: true, new_products: 0, product_count: 2}, passed: true});
+  const mid = rig(pages);
+  await mid.runner().preview(config, pages[urls[1]], 'discovery');
+  await mid.runner().start(); await mid.runner().tick();
+  assert.equal(mid.memory.run.status, 'discovery_incomplete');
+});
+
+test('stale, partial, and failed intermediate grids cannot finish cumulative discovery', async () => {
+  const config = require('../site_config/sarrieri.com.json');
+  const start = 'https://sarrieri.com/en-us/collections/lingerie';
+  const next = start + '?page=2';
+  const products = ['https://sarrieri.com/en-us/products/cream', 'https://sarrieri.com/en-us/products/blue'];
+  const first = {kind:'listing',url:start,products,next,end:{type:'cumulative-grid',current:1,settled:true,terminal:false}};
+  for (const second of [
+    {kind:'listing',url:next,products,end:{type:'cumulative-grid',current:2,settled:false,terminal:false}},
+    {kind:'listing',url:next,products:[products[1]],end:{type:'cumulative-grid',current:2,settled:true,terminal:true}},
+    {status:500,error:'failed intermediate grid'}
+  ]) {
+    const r = rig({[start]:first,[next]:second});
+    await r.runner().preview(config,first,'discovery');
+    await r.runner().start();
+    for(let i=0;i<3;i++){await r.runner().tick();r.advance(12000);}
+    assert.equal(r.memory.run.status,'discovery_incomplete');
+    assert.equal(r.memory.run.listings.discoveryComplete,false);
+  }
+});
+
+function sarrieriVideoQueue(urls) {
+  const source = discoverySource(urls);
+  source.report.site = 'sarrieri.com';
+  source.report.listings[0].url = source.report.listings[0].final_url = 'https://sarrieri.com/en-us/collections/lingerie';
+  return source;
+}
+
+test('Downloads video 403 pauses before visiting another product', async () => {
+  const config = require('../site_config/sarrieri.com.json');
+  const urls = ['https://sarrieri.com/en-us/products/bra-cream','https://sarrieri.com/en-us/products/bra-blue'];
+  const pages = Object.fromEntries(urls.map(url=>[url,{kind:'product',url,product:{name:'Bra',color:'Cream'}}]));
+  const gaps = [{reason:'video HTTP 403',host_denial:true}];
+  for (const result of [
+    {storage:'downloads',status:'published',record:{evidence:{video_gaps:gaps}}},
+    {storage:'receiver',status:'incomplete',hostDenial:true,record:{evidence:{video_gaps:gaps}}}
+  ]) {
+    const r = rig(pages,{[urls[0]]:result},{verifyResult:{storage:'receiver',status:'missing'}});
+    await r.runner().importDiscovery(config,[sarrieriVideoQueue(urls)]);
+    await r.runner().start();
+    for(let i=0;i<3;i++){await r.runner().tick();r.advance(12000);}
+    assert.equal(r.memory.run.status,'paused');
+    assert.deepEqual(r.visits,[urls[0]]);
+    assert.equal(r.memory.run.products[0].hostDenial,true);
+    assert.equal(summarizeTakeover(r.memory.run).videoGaps,1);
+  }
+});
+
+test('native video challenge headers and redirects stop acquisition before reading bytes and pause the runner', async t => {
+  const helpers = require('../extension_helpers.js');
+  const config = require('../site_config/sarrieri.com.json');
+  const urls = ['https://sarrieri.com/en-us/products/bra-cream','https://sarrieri.com/en-us/products/bra-blue'];
+  const pages = Object.fromEntries(urls.map(url => [url,{kind:'product',url,product:{name:'Bra',color:'Cream'}}]));
+  const videos = ['one','two'].map(name => ({
+    source_url: `https://sarrieri.com/cdn/shop/videos/c/vp/fixture/${name}.mp4`,
+    rendition: {format:'mp4',width:32,height:32}
+  }));
+  const imageUrl = 'https://sarrieri.com/cdn/shop/files/cream.png';
+  for (const [mode,status,headers] of [
+    ['challenge HTML',200,{'cf-mitigated':'challenge','content-type':'text/html'}],
+    ['challenge MP4',200,{'cf-mitigated':'challenge','content-type':'video/mp4'}],
+    ['challenge Location',200,{'location':'/cdn-cgi/challenge-platform/fixture'}],
+    ['unexpected HTML',200,{'content-type':'text/html; charset=utf-8'}],
+    ['redirect response',307,{'location':'https://example.test/other.mp4'}],
+    ['opaque redirect',0,{}],
+    ['manual Fetch redirect',302,{'location':'/cdn-cgi/challenge-platform/fixture','cf-mitigated':'challenge'}],
+    ['rejected Fetch redirect',302,{'location':'/cdn-cgi/challenge-platform/fixture','cf-mitigated':'challenge'}]
+  ]) {
+    await t.test(mode, async () => {
+      const r = rig(pages,{}, {verifyResult:{storage:'receiver',status:'missing'}});
+      const fetches = [], transportSteps = [], saved = new Map();
+      let bodyReads = 0, hostDenial = false, record;
+      const nativeFetch = mode === 'manual Fetch redirect' || mode === 'rejected Fetch redirect';
+      const dispatcher = {
+        dispatch(options, handler) {
+          // Deliver HTTP metadata directly to Node Fetch without opening a socket.
+          transportSteps.push(options.path);
+          assert.equal(options.origin,'https://sarrieri.com');
+          assert.equal(options.path,new URL(videos[0].source_url).pathname);
+          handler.onConnect(() => {});
+          handler.onHeaders(status,Object.entries(headers).flatMap(pair => pair.map(value => Buffer.from(value))),
+            () => {},'Found');
+          handler.onComplete([]);
+          return true;
+        }
+      };
+      r.io.capture = async (url,scope) => {
+        const identity = helpers.captureIdentity(url,'url','Cream');
+        record = await helpers.exportProductCapture({
+          identity, product:{name:'Bra'}, scope, captured_at:'2026-12-18T00:00:00Z',
+          html:'<html></html>',jsonld:[],images:[{original_url:imageUrl,fetched_url:imageUrl}],videos
+        }, {
+          attemptId:'0123456789abcdef',
+          fetchImage:async () => ({bytes:Uint8Array.from([137,80,78,71,13,10,26,10])}),
+          fetchVideo: url => helpers.fetchNativeVideo(url,config,async (requestedUrl,options) => {
+            fetches.push(requestedUrl);
+            assert.equal(options.redirect,'manual');
+            if (mode === 'opaque redirect')
+              return {type:'opaqueredirect',status:0,ok:false,redirected:false,headers:new Headers(),body:null};
+            const response = nativeFetch
+              ? await fetch(requestedUrl,{...options,dispatcher,
+                ...(mode === 'rejected Fetch redirect' ? {redirect:'error'} : {})})
+              : new Response('<title>Just a moment...</title>',{status,headers});
+            if (response.body) {
+              const getReader = response.body.getReader.bind(response.body);
+              response.body.getReader = () => { bodyReads++; return getReader(); };
+            }
+            return response;
+          }),
+          onVideoDenial:() => { hostDenial = true; },
+          saveBytes:async (path,bytes) => saved.set(path,bytes)
+        });
+        return {storage:'receiver',status:'published',identity,hostDenial,
+          videos:record.evidence.videos,videoGaps:record.evidence.video_gaps};
+      };
+      await r.runner().importDiscovery(config,[sarrieriVideoQueue(urls)]);
+      await r.runner().start();
+      for (let i=0;i<3;i++) { await r.runner().tick(); r.advance(12000); }
+      assert.deepEqual(fetches,[videos[0].source_url]);
+      assert.deepEqual(transportSteps,nativeFetch ? [new URL(videos[0].source_url).pathname] : []);
+      assert.equal(bodyReads,0);
+      assert.equal(record.evidence.images.length,1);
+      assert.equal(record.evidence.images[0].original_url,imageUrl);
+      assert.ok([...saved.keys()].some(path => path.endsWith('/images/0.png')));
+      assert.ok([...saved.keys()].at(-1).endsWith('/complete.json'));
+      assert.deepEqual(record.evidence.videos,[]);
+      assert.equal(record.evidence.video_gaps.length,2);
+      assert.match(record.evidence.video_gaps[0].reason,
+        mode.toLowerCase().includes('redirect') ? /video redirect denied/ : /challenge/);
+      assert.equal(record.evidence.video_gaps[0].host_denial,true);
+      assert.match(record.evidence.video_gaps[1].reason,/paused after denial/);
+      assert.equal(hostDenial,true);
+      assert.equal(r.memory.run.status,'paused');
+      assert.equal(r.memory.run.products[0].hostDenial,true);
+      assert.equal(r.memory.run.products[0].status,'captured');
+      assert.deepEqual(r.visits,[urls[0]]);
+    });
+  }
+});
+
+test('video coverage distinguishes legacy skips, verified empty media, and recorded gaps', async () => {
+  const config = require('../site_config/sarrieri.com.json');
+  const url = 'https://sarrieri.com/en-us/products/bra-cream';
+  for (const [reply,unknown,gaps,status] of [
+    [{storage:'receiver',status:'already'},1,0,'finished_with_gaps'],
+    [{storage:'receiver',status:'already',videos:[],videoGaps:[]},0,0,'complete'],
+    [{storage:'receiver',status:'already',videos:[],videoGaps:[{reason:'missing rendition'}]},0,1,'finished_with_gaps']
+  ]) {
+    const r = rig({}, {}, {verifyResult:reply});
+    await r.runner().importDiscovery(config,[sarrieriVideoQueue([url])]);
+    await r.runner().start();await r.runner().tick();r.advance(12000);await r.runner().tick();
+    assert.equal(r.memory.run.status,status);
+    assert.equal(summarizeTakeover(r.memory.run).videoCoverageUnknown,unknown);
+    assert.equal(summarizeTakeover(r.memory.run).videoGaps,gaps);
+    assert.deepEqual(r.visits,[]);
+  }
+});
+
+test('Prima Donna aliases bind the full colour ID to canonical completion and report video gaps', async () => {
+  const config = require('../site_config/www.primadonna.com.json');
+  const alias = 'https://www.primadonna.com/en-us/p/primadonna-bras-black-0161811ZWA';
+  const canonicalUrl = 'https://www.primadonna.com/en-us/p/primadonna-full-cup-bra-black-0161811ZWA';
+  const gap = {provider: 'brightcove', video_id: '123', reason: 'no direct MP4'};
+  const r = rig({[alias]: {kind:'product', url: canonicalUrl, canonicalUrl,
+    product: {name: 'Bra', color: 'black', category: 'lingerie / bra'}}},
+    {[alias]: {storage:'receiver', status:'published', identity:{domain:config.domain,
+      product_url:canonicalUrl, color_key:'url', selected_color:'black'}, videos:[], videoGaps:[gap]}});
+  const source = {sha256:'a'.repeat(64),report:{schema_version:1,format:'page-image-saver-discovery/v1',
+    mode:'discovery',site:config.domain,listings:[{url:alias,final_url:alias,products:[{url:alias}]}]}};
+  await r.runner().importDiscovery(config, [source]);
+  await r.runner().start(); await r.runner().tick(); r.advance(12000); await r.runner().tick();
+  assert.equal(r.captureCalls[0].binding.canonicalUrl, canonicalUrl);
+  assert.equal(r.memory.run.products[0].identity.product_url, canonicalUrl);
+  assert.equal(r.memory.run.status, 'finished_with_gaps');
+  assert.equal(summarizeTakeover(r.memory.run).productsCaptured, 1);
+  assert.equal(summarizeTakeover(r.memory.run).videoGaps, 1);
+});
+
+test('persisted listing denial pauses before pacing or marking discovery complete', async () => {
+  const r = rig({});
+  await prepare(r);
+  await r.runner().start();
+  r.io.listingDenial = async () => ({reason:'listing HTTP 429 from evidenced API',status:429});
+  await r.runner().tick();
+  assert.equal(r.memory.run.status,'paused');
+  assert.match(r.memory.run.reason,/429/);
+  assert.deepEqual(r.visits,[]);
+});
+
+
+test('a denial arriving after a terminal listing settles cannot be marked complete', async () => {
+  const config = require('../site_config/sarrieri.com.json');
+  const url = 'https://sarrieri.com/en-us/collections/lingerie';
+  const page = {kind:'listing',url,products:['https://sarrieri.com/en-us/products/bra'],next:null,
+    end:{type:'cumulative-grid',current:1,settled:true,terminal:true}};
+  const r=rig({[url]:page});
+  await r.runner().preview(config,page,'discovery');
+  await r.runner().start();await r.runner().tick();
+  assert.equal(r.memory.run.listings.discoveryComplete,true);
+  assert.equal(r.memory.run.status,'running');
+  r.io.listingDenial=async()=>({reason:'listing HTTP 429 from evidenced API',status:429});
+  r.advance(12000);await r.runner().tick();
+  assert.equal(r.memory.run.status,'paused');
+  assert.deepEqual(r.visits,[url]);
 });

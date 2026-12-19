@@ -24,6 +24,104 @@ chrome.webRequest.onHeadersReceived?.addListener(observeTakeoverHttp,
 chrome.webRequest.onCompleted.addListener(observeTakeoverHttp,
   {urls: ['<all_urls>'], types: ['main_frame']});
 
+// Register at service-worker startup, not just during a click. The owned tab
+// and first denial are durable in local storage independently of runner saves.
+const listingMonitorKey = 'catalogTakeoverListingMonitor';
+const listingApiHost = '20myln4bdk-dsn.algolia.net'; // evidenced in both saved Prima Donna listings
+const listingHttpFilter = {
+  urls: ['https://www.primadonna.com/*', 'https://sarrieri.com/*', 'https://' + listingApiHost + '/*'],
+  types: ['main_frame', 'xmlhttprequest', 'sub_frame', 'script', 'image', 'stylesheet', 'font', 'media', 'other']
+};
+let listingMonitorTail = Promise.resolve();
+let listingMonitorFault = null;
+function queueListingMonitor(action) {
+  const work = listingMonitorTail.then(action);
+  listingMonitorTail = work.then(() => {}, () => {});
+  return work;
+}
+function isCumulativeListingRun(run) {
+  return run?.config?.listing?.pagination?.type === 'cumulative' &&
+    ['www.primadonna.com', 'sarrieri.com'].includes(run.domain) && !!run.startedAt;
+}
+function monitorMatchesRun(monitor, run) {
+  return isCumulativeListingRun(run) && monitor?.domain === run.domain && monitor.startedAt === run.startedAt;
+}
+async function readListingMonitorState() {
+  return chromeCallback(callback => chrome.storage.local.get(
+    [listingMonitorKey, 'catalogTakeoverRun', 'catalogTakeoverTabId'], callback));
+}
+async function settledListingMonitorState() {
+  while (true) {
+    const pending = listingMonitorTail;
+    await pending;
+    if (listingMonitorFault) throw listingMonitorFault;
+    const state = await readListingMonitorState();
+    // An event can enqueue a denial while the asynchronous storage read is
+    // pending. Re-read after that write before authorizing any action.
+    if (pending === listingMonitorTail) return state;
+  }
+}
+async function listingDenial(run) {
+  if (!isCumulativeListingRun(run)) return null;
+  const monitor = (await settledListingMonitorState())[listingMonitorKey];
+  return monitorMatchesRun(monitor, run) ? monitor.denial || null : null;
+}
+function assignListingMonitor(run, tabId) {
+  return queueListingMonitor(async () => {
+    if (listingMonitorFault) throw listingMonitorFault;
+    const state = await readListingMonitorState();
+    if (!monitorMatchesRun({domain: run.domain, startedAt: run.startedAt}, state.catalogTakeoverRun) ||
+        state.catalogTakeoverRun.status !== 'running' || state.catalogTakeoverRun.generation !== run.generation)
+      throw new Error('listing run changed before tab assignment');
+    const prior = state[listingMonitorKey];
+    if (monitorMatchesRun(prior, run) && prior.denial) return prior.denial;
+    await chromeCallback(callback => chrome.storage.local.set({catalogTakeoverTabId: tabId,
+      [listingMonitorKey]: {domain: run.domain, startedAt: run.startedAt, tabId}}, callback));
+    return null;
+  });
+}
+function persistListingDenial(tabId, host, reason, status = null, startedAt = null) {
+  return queueListingMonitor(async () => {
+    const state = await readListingMonitorState();
+    const monitor = state[listingMonitorKey], run = state.catalogTakeoverRun;
+    if (!monitorMatchesRun(monitor, run) || monitor.tabId !== tabId || state.catalogTakeoverTabId !== tabId ||
+        !['running', 'paused'].includes(run.status) || (startedAt && monitor.startedAt !== startedAt) ||
+        !(host === monitor.domain || monitor.domain === 'www.primadonna.com' && host === listingApiHost))
+      return null;
+    if (monitor.denial) return monitor.denial;
+    const denial = {reason, status, host, observedAt: new Date().toISOString()};
+    await chromeCallback(callback => chrome.storage.local.set({[listingMonitorKey]: {...monitor, denial}}, callback));
+    if (status === 403 || status === 429) takeoverBlockedWaiters.get(tabId)?.(status);
+    return denial;
+  }).catch(error => { listingMonitorFault = new Error('listing denial could not be persisted: ' + error.message); throw listingMonitorFault; });
+}
+function observeListingHttp(details) {
+  if (!Number.isInteger(details.tabId) || details.tabId < 0 || !details.url) return;
+  const url = new URL(details.url);
+  const headers = details.responseHeaders || [];
+  const header = name => headers.find(value => value.name.toLowerCase() === name)?.value || '';
+  const status = [403, 429].includes(details.statusCode) ? details.statusCode : null;
+  const isChallengePath = path => path.startsWith('/cdn-cgi/challenge-platform/');
+  let redirectedToChallenge = false;
+  try { if (header('location')) redirectedToChallenge = isChallengePath(new URL(header('location'), url).pathname); } catch (_) {}
+  const challenge = /\bchallenge\b/i.test(header('cf-mitigated')) || redirectedToChallenge ||
+    isChallengePath(url.pathname) ||
+    url.hostname === listingApiHost && /^text\/html\b/i.test(header('content-type'));
+  if (!status && !challenge) return;
+  const reason = status ? `listing HTTP ${status} from ${url.hostname}` : `listing challenge from ${url.hostname}`;
+  // The callback can run during initial navigation or at any later interval.
+  // Queue the storage write immediately and then wake the runner to pause it.
+  void persistListingDenial(details.tabId, url.hostname, reason, status).then(denial => {
+    if (denial) return tickAfterSettingsReady();
+  }).catch(error => console.error('listing denial persistence failed', error));
+}
+chrome.webRequest.onHeadersReceived?.addListener(observeListingHttp, listingHttpFilter, ['responseHeaders']);
+chrome.webRequest.onCompleted.addListener(observeListingHttp, listingHttpFilter, ['responseHeaders']);
+
+function listingDenialPage(denial) {
+  return {status: denial.status || 200, kind: 'challenge', error: denial.reason};
+}
+
 function chromeCallback(call) {
   return new Promise((resolve, reject) => call(result => {
     if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
@@ -119,6 +217,7 @@ async function readTakeoverBinding(binding) {
       run.current.url !== binding.expectedUrl ||
       run.current.binding?.documentId !== binding.documentId ||
       run.current.binding?.documentUrl !== binding.documentUrl ||
+      run.current.binding?.canonicalUrl !== binding.canonicalUrl ||
       run.current.binding.tabId !== binding.tabId ||
       run.current.binding.selectedColor !== binding.selectedColor) {
     throw new Error('take-over run/tab binding changed');
@@ -158,18 +257,79 @@ const takeoverIo = {
   },
   clearAlarm: async () => chrome.alarms.clear(TAKEOVER_ALARM),
   checkReceiver: mode => checkTakeoverReceiver(mode, CONFIG.receiver),
+  listingDenial,
   load: async (url, options = {}) => {
-    const old = await chromeCallback(callback => chrome.storage.local.get('catalogTakeoverTabId', callback));
+    const old = await chromeCallback(callback => chrome.storage.local.get(['catalogTakeoverTabId', listingMonitorKey], callback));
     let tab = null;
-    if (Number.isInteger(old.catalogTakeoverTabId)) {
-      try {
-        const existing = await chromeCallback(callback => chrome.tabs.get(old.catalogTakeoverTabId, callback));
-        if (existing) tab = await chromeCallback(callback =>
-          chrome.tabs.update(existing.id, {url, active: false}, callback));
-      } catch (_) { /* A closed take-over tab can be replaced. */ }
+    const activeRun = await takeoverIo.read();
+    const monitored = options.expect === 'listing' && isCumulativeListingRun(activeRun);
+    const previous = activeRun?.listings?.visited?.at(-1);
+    const checkDenial = () => listingDenial(activeRun);
+    const alreadyDenied = await checkDenial();
+    if (alreadyDenied) return listingDenialPage(alreadyDenied);
+    async function inspected(reply, ownedTab, status = 200) {
+      if (monitored && reply.page.kind === 'challenge') {
+        await persistListingDenial(ownedTab.id, activeRun.domain, 'listing challenge detected', null, activeRun.startedAt);
+      }
+      const denial = await checkDenial();
+      return denial ? listingDenialPage(denial) : {...reply.page, tabId: ownedTab.id, status};
     }
-    if (!tab) tab = await chromeCallback(callback => chrome.tabs.create({url, active: false}, callback));
-    await chromeCallback(callback => chrome.storage.local.set({catalogTakeoverTabId: tab.id}, callback));
+    const priorMonitor = old[listingMonitorKey];
+    const sameMonitor = monitored && monitorMatchesRun(priorMonitor, activeRun) &&
+      priorMonitor.tabId === old.catalogTakeoverTabId;
+    if (sameMonitor && previous?.documentId && previous.next_url === url && Number.isInteger(old.catalogTakeoverTabId)) {
+      const existing = await chromeCallback(callback => chrome.tabs.get(old.catalogTakeoverTabId, callback)).catch(() => null);
+      if (existing && !existing.pendingUrl && takeoverSameUrl(existing.url, previous.url)) {
+        const denial = await checkDenial();
+        if (denial) return listingDenialPage(denial);
+        try {
+          const reply = await takeoverMessage(existing.id, {action: 'takeoverAdvanceListing',
+            expectedUrl: url, previousUrl: previous.url, documentId: previous.documentId, listingStartedAt: activeRun.startedAt});
+          return await inspected(reply, existing);
+        } catch (error) {
+          const blocked = await checkDenial();
+          if (blocked) return listingDenialPage(blocked);
+          throw error;
+        }
+      }
+      // A worker restart after a successful click may already be on the queued page.
+      if (existing && !existing.pendingUrl && takeoverSameUrl(existing.url, url)) {
+        const denial = await checkDenial();
+        if (denial) return listingDenialPage(denial);
+        const reply = await takeoverMessage(existing.id, {action: 'takeoverInspect', mode: activeRun.mode,
+          expect: 'listing', listingStartedAt: activeRun.startedAt});
+        return inspected(reply, existing);
+      }
+    }
+    if (monitored) {
+      if (sameMonitor && Number.isInteger(old.catalogTakeoverTabId))
+        tab = await chromeCallback(callback => chrome.tabs.get(old.catalogTakeoverTabId, callback)).catch(() => null);
+      // Claim an inert tab before initial navigation, so even the earliest
+      // hydration XHR is associated with its run and owned tab.
+      if (!tab) tab = await chromeCallback(callback => chrome.tabs.create({url: 'about:blank', active: false}, callback));
+      const denied = await assignListingMonitor(activeRun, tab.id);
+      if (denied) return listingDenialPage(denied);
+      const beforeNavigation = await checkDenial();
+      if (beforeNavigation) return listingDenialPage(beforeNavigation);
+      tab = await chromeCallback(callback => chrome.tabs.update(tab.id, {url, active: false}, callback));
+    } else {
+      if (Number.isInteger(old.catalogTakeoverTabId)) {
+        try {
+          const existing = await chromeCallback(callback => chrome.tabs.get(old.catalogTakeoverTabId, callback));
+          if (existing) {
+            const denied = await checkDenial();
+            if (denied) return listingDenialPage(denied);
+            tab = await chromeCallback(callback => chrome.tabs.update(existing.id, {url, active: false}, callback));
+          }
+        } catch (_) { /* A closed take-over tab can be replaced. */ }
+      }
+      if (!tab) {
+        const denied = await checkDenial();
+        if (denied) return listingDenialPage(denied);
+        tab = await chromeCallback(callback => chrome.tabs.create({url, active: false}, callback));
+      }
+      await chromeCallback(callback => chrome.storage.local.set({catalogTakeoverTabId: tab.id}, callback));
+    }
     if (old.catalogTakeoverTabId && old.catalogTakeoverTabId !== tab.id) {
       chrome.tabs.remove(old.catalogTakeoverTabId, () => { void chrome.runtime.lastError; });
     }
@@ -178,14 +338,20 @@ const takeoverIo = {
       takeoverHttpStatus.get(tab.id) || 200;
     takeoverHttpStatus.delete(tab.id);
     takeoverBlockedStatus.delete(tab.id);
-    if ([403, 429].includes(status)) return {status};
+    if ([403, 429].includes(status)) {
+      if (monitored) await persistListingDenial(tab.id, activeRun.domain, `listing HTTP ${status} from ${activeRun.domain}`, status);
+      return {status};
+    }
+    const denied = await checkDenial();
+    if (denied) return listingDenialPage(denied);
     const run = await takeoverIo.read();
     if (completed.url && new URL(completed.url).hostname !== run.domain)
       return {status: 0, error: 'redirected outside configured site'};
     if ([404, 410].includes(status)) return {status};
     const reply = await takeoverMessage(tab.id, {action: 'takeoverInspect', mode: run.mode || 'capture',
-      expect: options.expect || null, challengeOnly: status >= 400});
-    return {...reply.page, tabId: tab.id, status};
+      expect: options.expect || null, challengeOnly: status >= 400,
+      ...(monitored ? {listingStartedAt: activeRun.startedAt} : {})});
+    return inspected(reply, tab, status);
   },
   capture: async (url, scope, binding) => {
     if (!binding || binding.expectedUrl !== url) throw new Error('take-over capture URL binding mismatch');
@@ -331,6 +497,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch(() => sendResponse({success: true, allowed: false}));
     return true;
   }
+  if (message.action === 'takeoverListingChallenge' || message.action === 'takeoverListingClickAllowed') {
+    (async () => {
+      const run = await takeoverIo.read();
+      const tabId = sender.tab?.id;
+      const host = sender.url ? new URL(sender.url).hostname : null;
+      if (!isCumulativeListingRun(run) || message.listingStartedAt !== run.startedAt || host !== run.domain ||
+          !Number.isInteger(tabId)) throw new Error('listing monitor sender mismatch');
+      if (message.action === 'takeoverListingChallenge') {
+        const denial = await persistListingDenial(tabId, host, 'listing challenge detected', null, message.listingStartedAt);
+        if (denial) void tickAfterSettingsReady().catch(console.error);
+        return {success: !!denial};
+      }
+      const denial = await listingDenial(run);
+      if (denial) return {success: true, allowed: false, reason: denial.reason};
+      const state = await settledListingMonitorState();
+      const monitor = state[listingMonitorKey], current = state.catalogTakeoverRun;
+      const allowed = monitorMatchesRun(monitor, current) && monitor.startedAt === message.listingStartedAt &&
+        monitor.tabId === tabId && state.catalogTakeoverTabId === tabId && !monitor.denial &&
+        current.status === 'running' && current.current?.phase === 'listing' &&
+        takeoverSameUrl(current.current.url, message.expectedUrl);
+      return {success: true, allowed, reason: monitor?.denial?.reason || 'listing run changed'};
+    })().then(sendResponse).catch(error => sendResponse({success: false, error: String(error?.message || error)}));
+    return true;
+  }
   if (!['takeoverPreview', 'takeoverStart', 'takeoverPause', 'takeoverStop',
     'takeoverResume', 'takeoverStatus', 'takeoverExport', 'takeoverImportDiscovery'].includes(message.action)) return false;
   const handle = async () => {
@@ -429,10 +619,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return {bytes, contentType: response.headers?.get?.('content-type') || null,
       fetched_url: response.url};
   };
+  const fetchVideo = async url => {
+    const run = await assertCaptureAuthority();
+    return helpers.fetchNativeVideo(url, run?.config);
+  };
   const download = async () => {
     await assertCaptureAuthority();
     return helpers.exportProductCapture(message.payload, {
-      fetchImage,
+      fetchImage, fetchVideo,
       saveBytes: async (filename, bytes) => {
         const dataUrl = await blobToDataUrl(new Blob([bytes], {type: 'application/octet-stream'}));
         await assertCaptureAuthority();
@@ -451,7 +645,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const run = await assertCaptureAuthority();
     if (binding) {
       if (!globalThis.PageImageSaverTakeover.captureIdentityMatches(
-        message.payload?.identity, run, binding.expectedUrl, binding.selectedColor ?? null)) {
+        message.payload?.identity, run, binding.expectedUrl, binding.selectedColor ?? null) ||
+          binding.canonicalUrl && !takeoverSameUrl(message.payload.identity.product_url, binding.canonicalUrl)) {
         throw new Error('take-over capture sender or identity mismatch');
       }
       if (CONFIG.receiver?.enabled !== true && run.mode !== 'capture-discovery')
@@ -465,9 +660,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (binding && url.endsWith('/v1/completion')) trackTakeoverPublication(save);
           return fetch(url, options);
         },
-        fetchImage, download
+        fetchImage, fetchVideo, download
       })
-      : download().then(record => ({storage: 'downloads', status: 'published', record}));
+      : download().then(record => ({storage: 'downloads', status: 'published', record,
+        ...(helpers.videoHostDenied({record}) ? {hostDenial: true} : {})})).catch(error => {
+          if (!error.hostDenial) throw error;
+          return {storage: 'downloads', status: 'incomplete', hostDenial: true,
+            reason: 'video host denial; Downloads completion failed', record: error.record, bundle: error.bundle};
+        });
   })();
   save.then(result => sendResponse({success: true, ...result}))
     .catch(error => sendResponse({success: false, error: String(error?.message || error)}));

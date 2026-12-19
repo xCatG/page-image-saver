@@ -2438,6 +2438,8 @@ function capturePageProduct(config = null) {
 }
 
 function captureProductSeen(config, product = capturePageProduct(config)) {
+  if (config?.listing?.pagination?.type === 'cumulative')
+    return new RegExp(config.product.pathPattern).test(window.location.pathname) && !!product.product_id;
   if (config?.product?.renditionResolver === 'vandevelde-nextdata')
     return window.location.pathname.startsWith('/en-us/p/') && !!product.product_id;
   if (config?.product?.pageSelector) return !!document.querySelector(config.product.pageSelector);
@@ -2573,7 +2575,9 @@ function assertTakeoverBinding(binding, config = null) {
   if (goneReason) throw new Error(goneReason);
   const canonical = captureCanonicalUrl({forBinding: true, config});
   const sameProduct = expected => same(canonical, expected) ||
+    (config?.canonicalProductAlias && helpers.primaDonnaSameProduct(canonical, expected)) ||
     helpers.victoriasSecretSameProductChoice(canonical, expected);
+  if (binding.canonicalUrl && !same(canonical, binding.canonicalUrl)) throw new Error(prefix + 'canonical changed');
   if (!sameProduct(binding.expectedUrl) && !sameProduct(binding.documentUrl))
     throw new Error(`${prefix}canonical ${canonical} vs ${binding.expectedUrl} (document URL ${expectedLocation})`);
 }
@@ -2613,7 +2617,7 @@ async function captureCurrentProduct({manual, scopeOverride = null, binding = nu
     return {color: policy === 'url' ? captureCanonicalUrl({config}) : captureSelectedColor(product, config), gallery,
       colorConflict: !!(product.color && swatchColor && product.color !== swatchColor)};
   };
-  const url = binding?.expectedUrl || captureCanonicalUrl({config});
+  const url = binding?.canonicalUrl || binding?.expectedUrl || captureCanonicalUrl({config});
   let previous = previousCaptureStates.get(url);
   // A different row order alone is not evidence that a new color's images loaded.
   if (previous && selectedGallery && matchesSelection(previous.gallery)) {
@@ -2636,6 +2640,11 @@ async function captureCurrentProduct({manual, scopeOverride = null, binding = nu
   const images = state.gallery.map(url => globalThis.PageImageSaverHelpers.captureImageUrls(url, transform));
   const payload = {identity, captured_at: new Date().toISOString(), scope, product,
     html: capturePageHtml(), jsonld: evidence, images};
+  if (binding && config?.product?.videos) {
+    const reader = globalThis.PageImageSaverHelpers.siteHooks[config.product.renditionResolver].productVideos;
+    const {videos, videoGaps} = reader(document, window.location.href, config, captureJsonLd);
+    Object.assign(payload, {videos, videoGaps});
+  }
   assertTakeoverBinding(binding, config); // Guard before background image acquisition.
   const result = await new Promise((resolve, reject) => chrome.runtime.sendMessage(
     {action: 'captureProductLocal', payload, runBinding: binding, autoPageLoad}, response => {
@@ -2758,19 +2767,21 @@ function takeoverCategoryFromEvidence(breadcrumbCategory = '') {
     document.querySelector('[itemprop="category"], nav.breadcrumbs, .breadcrumbs')?.textContent?.trim() || '';
 }
 
+function takeoverChallengePresent(widget = null, config = null) {
+  const markerSelector = 'iframe[src*="captcha"], .g-recaptcha, [data-sitekey]';
+  const challengeText = `${document.title} ${document.body?.innerText?.slice(0, 2000) || ''}`;
+  const hasChallengeMarker = widget
+    ? Array.from(document.querySelectorAll(markerSelector)).some(node => !(typeof widget === 'function' ? widget(node, config) : node.matches(widget)))
+    : document.querySelector(markerSelector);
+  return /verify you are human|unusual traffic|access denied|captcha|bot challenge/i.test(challengeText) ||
+    !!hasChallengeMarker;
+}
+
 async function inspectTakeoverPage(config, mode = 'capture', expect = null, challengeOnly = false) {
   const hook = globalThis.PageImageSaverHelpers.siteHooks?.[config.product?.renditionResolver];
   const widget = !challengeOnly && new RegExp(config.product?.pathPattern || '^$').test(window.location.pathname)
     ? hook?.nonChallengeWidget : null;
-  const markerSelector = 'iframe[src*="captcha"], .g-recaptcha, [data-sitekey]';
-  const challenged = () => {
-    const challengeText = `${document.title} ${document.body?.innerText?.slice(0, 2000) || ''}`;
-    const hasChallengeMarker = widget
-      ? Array.from(document.querySelectorAll(markerSelector)).some(node => !(typeof widget === 'function' ? widget(node, config) : node.matches(widget)))
-      : document.querySelector(markerSelector);
-    return /verify you are human|unusual traffic|access denied|captcha|bot challenge/i.test(challengeText) ||
-      !!hasChallengeMarker;
-  };
+  const challenged = () => takeoverChallengePresent(widget, config);
   if (challenged()) return {kind: 'challenge', url: window.location.href};
   // HTTP error documents carry no trustworthy product evidence; inspect only for a challenge.
   if (challengeOnly) return {url: window.location.href};
@@ -2820,6 +2831,7 @@ async function inspectTakeoverPage(config, mode = 'capture', expect = null, chal
       product.category || takeoverCategory();
     return {kind: 'product', url: window.location.href, documentId: takeoverDocumentId,
       product: {...product, category}, colorLinks,
+      ...(config.canonicalProductAlias ? {canonicalUrl: captureCanonicalUrl({config})} : {}),
       imageCount: captureGallery(config, 'site').length};
   }
   if (expect === 'product')
@@ -2828,7 +2840,15 @@ async function inspectTakeoverPage(config, mode = 'capture', expect = null, chal
     throw new Error('Discovery needs saved listing evidence for pagination and totals');
   const inspectListing = globalThis.PageImageSaverHelpers.siteHooks?.[config.listing?.inspector]?.inspectListing;
   if (inspectListing) {
-    const listing = inspectListing(document, window.location.href, config);
+    let listing = inspectListing(document, window.location.href, config);
+    if (config.listing.pagination?.type === 'cumulative') {
+      const deadline = Date.now() + 5000;
+      while (!listing.end?.settled && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 200));
+        if (challenged()) return {kind: 'challenge', url: window.location.href};
+        listing = inspectListing(document, window.location.href, config);
+      }
+    }
     return {kind: 'listing', url: window.location.href, documentId: takeoverDocumentId,
       locale: document.documentElement.lang || null, ...listing};
   }
@@ -2937,6 +2957,37 @@ async function inspectTakeoverPage(config, mode = 'capture', expect = null, chal
     documentId: takeoverDocumentId, products, cards, locale: document.documentElement.lang || null, next, end};
 }
 
+async function advanceCumulativeListing(config, expectedUrl, previousUrl, previousDocumentId, authorize) {
+  const helpers = globalThis.PageImageSaverHelpers;
+  if (takeoverDocumentId !== previousDocumentId || !helpers.sameDocumentUrl(window.location.href, previousUrl))
+    throw new Error('cumulative listing document changed');
+  const current = await inspectTakeoverPage(config, 'discovery', 'listing');
+  if (current.kind === 'challenge') return current;
+  if (!current.end?.settled || current.end.terminal || !helpers.sameDocumentUrl(current.next, expectedUrl))
+    throw new Error('previous cumulative listing is not ready to advance');
+  const selector = config.domain === 'www.primadonna.com'
+    ? 'main#maincontent button[data-qa="show-more-button"]' : 'collection-load-more button.js-btn-load-more';
+  const button = document.querySelector(selector);
+  if (!button || button.disabled) throw new Error('cumulative load-more control unavailable');
+  await authorize(); // Recheck the durable host denial immediately before clicking.
+  if (takeoverChallengePresent()) return {kind: 'challenge', url: window.location.href};
+  if (takeoverDocumentId !== previousDocumentId || !helpers.sameDocumentUrl(window.location.href, previousUrl) ||
+      !button.isConnected || button.disabled) throw new Error('cumulative listing document changed before click');
+  button.click();
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 200));
+    if (/verify you are human|access denied|captcha|bot challenge/i.test(document.title + ' ' + document.body?.innerText?.slice(0, 2000)))
+      return {kind: 'challenge', url: window.location.href};
+    if (!helpers.sameDocumentUrl(window.location.href, expectedUrl)) continue;
+    const listing = helpers.siteHooks[config.listing.inspector].inspectListing(document, window.location.href, config);
+    if (listing.end?.settled)
+      return {kind: 'listing', url: window.location.href, documentId: takeoverDocumentId,
+        locale: document.documentElement.lang || null, ...listing};
+  }
+  throw new Error('cumulative load-more did not settle for requested page');
+}
+
 // A site must be explicitly enabled in the panel, and must have a product
 // selector config. Unknown sites remain a manual, user-selected workflow.
 setTimeout(async () => {
@@ -3019,10 +3070,35 @@ function takeoverEvidenceDiagnostic() {
     lang: text(document.documentElement?.lang), ready_state: document.readyState, jsonld};
 }
 
+let listingChallengeWatch = null;
+function watchListingChallenge(config, listingStartedAt) {
+  if (!listingStartedAt || config?.listing?.pagination?.type !== 'cumulative' ||
+      listingChallengeWatch?.startedAt === listingStartedAt) return;
+  listingChallengeWatch?.observer.disconnect();
+  let scheduled = false;
+  const check = () => {
+    scheduled = false;
+    if (listingChallengeWatch?.startedAt !== listingStartedAt) return;
+    if (takeoverChallengePresent()) {
+      observer.disconnect();
+      chrome.runtime.sendMessage({action: 'takeoverListingChallenge', listingStartedAt})
+        .catch(error => console.error('listing challenge report failed', error));
+    } else if (window.location.pathname !== config.listing.pagination.path) observer.disconnect();
+  };
+  const observer = new MutationObserver(() => {
+    if (!scheduled) { scheduled = true; setTimeout(check, 100); }
+  });
+  listingChallengeWatch = {startedAt: listingStartedAt, observer};
+  observer.observe(document.documentElement, {childList: true, subtree: true, characterData: true,
+    attributes: true, attributeFilter: ['src', 'class', 'data-sitekey']});
+  check();
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'takeoverInspect') {
     loadCaptureSiteConfig().then(config => {
       if (!config) throw new Error('site config unavailable');
+      if (message.expect === 'listing') watchListingChallenge(config, message.listingStartedAt);
       return inspectTakeoverPage(config, message.mode, message.expect || null, message.challengeOnly === true);
     }).then(page => sendResponse({success: true, page}))
       .catch(error => {
@@ -3032,6 +3108,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({success: false, error: String(error?.message || error),
           errorCode: invalid ? error.code : undefined, diagnostic});
       });
+    return true;
+  } else if (message.action === 'takeoverAdvanceListing') {
+    loadCaptureSiteConfig().then(config => {
+      if (config?.listing?.pagination?.type !== 'cumulative') throw new Error('site has no cumulative listing support');
+      watchListingChallenge(config, message.listingStartedAt);
+      return advanceCumulativeListing(config, message.expectedUrl, message.previousUrl, message.documentId, async () => {
+        const permission = await chrome.runtime.sendMessage({action: 'takeoverListingClickAllowed',
+          listingStartedAt: message.listingStartedAt, expectedUrl: message.expectedUrl});
+        if (!permission?.success || !permission.allowed)
+          throw new Error(permission?.reason || permission?.error || 'listing click authorization failed');
+      });
+    }).then(page => sendResponse({success: true, page}))
+      .catch(error => sendResponse({success: false, error: String(error?.message || error)}));
     return true;
   } else if (message.action === 'takeoverDocumentCheck') {
     sendResponse({success: true, documentId: takeoverDocumentId, url: window.location.href});

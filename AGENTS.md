@@ -54,3 +54,20 @@ HOPE and Loungerie use fixed, colour-specific `/<slug>/p` queues built with
 [HOPE](docs/sites/www.hopeoficial.com.br.md) and [Loungerie](docs/sites/www.loungerie.com.br.md)
 recipes. Use `python tests/vtex_br_browser.py -v` with Playwright Chromium for
 the offline saved-page checks.
+
+## Prima Donna and I.D. Sarrieri owner-browser capture
+
+Both US lingerie listings use cumulative load-more paging. Completion requires
+consecutive loaded grids, prior URL containment and independent terminal
+control evidence. Prima Donna also reconciles query batches and grid counts
+with its initial Algolia state. The saved p20 grid is partial (622/694).
+Prima Donna December PDPs use a canonical color-specific ID, ProductGroup
+JSON-LD and the primary gallery. Sarrieri uses the primary Shopify product
+object with validated USD price and one color per product. Native MP4s are
+captured with evidence; unresolved Brightcove instances are video gaps.
+Run `python tests/pd_sarrieri_browser.py -v` with cached Playwright Chromium.
+See [site smoke recipe](docs/sites/pd-sarrieri.md).
+
+- Cumulative listing denials are stored independently of runner saves and
+  checked before any subsequent click, navigation or completion. Prima Donna
+  listing API monitoring is restricted to its saved Algolia DSN host.

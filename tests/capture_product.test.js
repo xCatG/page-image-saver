@@ -472,3 +472,82 @@ test('v1 export keeps scope metadata outside the completion product and evidence
   assert.deepEqual(evidence.jsonld, [source]);
   assert.equal(facts.category, source.category);
 });
+
+test('MP4 evidence is hashed; bad or denied renditions preserve image completion and record gaps', async () => {
+  const video = {source_url:'https://shop.example.test/cdn/shop/videos/video.mp4',
+    rendition:{format:'mp4',height:32,width:32}};
+  const mp4 = fs.readFileSync(path.join(__dirname, 'fixtures/native-video-32x32.mp4'));
+  const imageUrl = 'https://shop.example.test/image.png';
+  const payload = {identity:helpers.captureIdentity('https://shop.example.test/bra', 'url', 'Black'),
+    product:{name:'Bra'}, captured_at:'2026-12-18T00:00:00Z',scope:{decision:'review',reason:'fixture'},
+    html:'<html></html>',jsonld:[],images:[{original_url:imageUrl,fetched_url:imageUrl}],videos:[video]};
+  for (const outcome of ['valid','invalid','denied','upload','empty','oversized','sample-4k','sample-contradictory','sample-missing','sample-count']) {
+    const saves = new Map();
+    const result = await helpers.exportProductCapture(payload,{
+      attemptId:'0123456789abcdef',
+      fetchImage:async()=>({bytes:Uint8Array.from([137,80,78,71,13,10,26,10])}),
+      fetchVideo:async()=>{
+        if (outcome === 'denied') throw new Error('video HTTP 403');
+        if (outcome === 'empty') return {bytes: Buffer.from('00000010667479706162636465666768000000086d6f6f76000000086d646174', 'hex')};
+        if (outcome === 'oversized') {
+          const copy = Buffer.from(mp4); const offset = copy.indexOf('tkhd') - 4;
+          copy.writeUInt32BE(2160 * 65536, offset + copy.readUInt32BE(offset) - 4);
+          return {bytes: copy};
+        }
+        if (outcome.startsWith('sample-')) {
+          const copy = Buffer.from(mp4);
+          const description = copy.indexOf('stsd');
+          const entry = copy.indexOf('avc1', description);
+          assert.equal(copy.readUInt16BE(entry + 28), 32);
+          assert.equal(copy.readUInt16BE(entry + 30), 32);
+          if (outcome === 'sample-missing') copy.write('free', description);
+          else if (outcome === 'sample-count') copy.writeUInt32BE(0, description + 8);
+          else {
+            copy.writeUInt16BE(outcome === 'sample-4k' ? 3840 : 64, entry + 28);
+            copy.writeUInt16BE(outcome === 'sample-4k' ? 2160 : 32, entry + 30);
+          }
+          return {bytes: copy};
+        }
+        return {bytes:outcome === 'valid' || outcome === 'upload' ? mp4 : Buffer.from('<html>')};
+      },
+      saveBytes:async(path, bytes)=>{
+        if (outcome === 'upload' && path.includes('/videos/')) throw new Error('receiver rejected video');
+        saves.set(path, bytes);
+      }
+    });
+    assert.equal(result.evidence.images.length,1);
+    assert.ok([...saves.keys()].at(-1).endsWith('/complete.json'));
+    assert.equal(result.evidence.videos.length, outcome === 'valid' ? 1 : 0);
+    assert.equal(result.evidence.video_gaps.length, outcome === 'valid' ? 0 : 1);
+    if (outcome.startsWith('sample-')) assert.match(result.evidence.video_gaps[0].reason, /MP4.*sample/i);
+    if (outcome === 'valid') assert.equal(result.evidence.videos[0].sha256,
+      crypto.createHash('sha256').update(mp4).digest('hex'));
+  }
+});
+
+test('native video fetch boundary requests only allowlisted first-party MP4 and refuses redirects', async () => {
+  const config = require('../site_config/sarrieri.com.json');
+  const valid = 'https://sarrieri.com/cdn/shop/videos/c/vp/fixture/video.mp4?v=0';
+  const calls=[];
+  const mp4 = fs.readFileSync(path.join(__dirname,'fixtures/native-video-32x32.mp4'));
+  const fetcher=async(url,options)=>{
+    calls.push(url);
+    assert.equal(options.redirect,'manual');
+    assert.equal(options.credentials,'include');
+    return new Response(mp4);
+  };
+  for(const url of [
+    'https://sarrieri.com/cdn/shop/videos/video.m3u8',
+    'https://sarrieri.com/cdn/shop/files/image.mp4',
+    'https://evil.test/cdn/shop/videos/video.mp4',
+    'https://players.brightcove.net/video.mp4',
+    'https://sarrieri.com.evil.test/cdn/shop/videos/video.mp4'
+  ]) await assert.rejects(helpers.fetchNativeVideo(url,config,fetcher),/allowlist/);
+  await assert.rejects(helpers.fetchNativeVideo(valid,require('../site_config/www.primadonna.com.json'),fetcher),/allowlist/);
+  await helpers.fetchNativeVideo(valid,config,fetcher);
+  await assert.rejects(helpers.fetchNativeVideo(valid,config,async(url,options)=>{
+    calls.push(url);assert.equal(options.redirect,'manual');
+    return new Response('',{status:302,headers:{location:'https://evil.test/video.mp4'}});
+  }),/video redirect denied/);
+  assert.deepEqual(calls,[valid,valid]);
+});

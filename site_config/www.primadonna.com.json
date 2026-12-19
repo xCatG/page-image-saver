@@ -6,13 +6,25 @@
   "currency": "USD",
   "colorVariantStrategy": "separate-url",
   "listing": {
-    "enabled": false,
-    "reason": "Saved listing pagination and displayed-total evidence required before discovery."
+    "productLinkSelector": "main#maincontent a[data-qa=\"product-card-link\"][country=\"US\"][href*=\"/en-us/p/\"]",
+    "inspector": "cumulative-listing",
+    "pagination": {
+      "type": "cumulative",
+      "path": "/en-us/lingerie",
+      "parameter": "prod_pd-us_en-us[page]"
+    },
+    "endCheck": {
+      "type": "cumulative-grid"
+    }
   },
   "product": {
-    "allImagesSelector": "script#__NEXT_DATA__",
-    "renditionResolver": "vandevelde-nextdata",
-    "lazyLoad": false
+    "pageSelector": "[data-sentry-element=\"ProductImagesContainer\"], script#__NEXT_DATA__",
+    "allImagesSelector": "[data-sentry-element=\"ProductImagesContainer\"] img",
+    "renditionResolver": "primadonna-december",
+    "pathPattern": "^/en-us/p/",
+    "lazyLoad": false,
+    "videos": true
   },
-  "notes": "Owner-browser US PDP capture from imported discovery queues. Next product.media URLs preserved verbatim; exact URL/id/locale and USD facts required. Colour-specific URLs; no swatch or size clicks. Listing discovery is disabled pending saved listing evidence. No Linux storefront requests."
+  "notes": "US lingerie cumulative listing and December ProductGroup/primary gallery evidence; bind the full color-specific product ID to canonical URL; Brightcove IDs recorded as gaps.",
+  "canonicalProductAlias": true
 }

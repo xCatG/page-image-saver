@@ -1,7 +1,7 @@
 (function(root) {
   'use strict';
 
-  const {validateReceiverSettings, captureUrlError, exportProductCapture, captureSha256} =
+  const {validateReceiverSettings, captureUrlError, exportProductCapture, captureSha256, videoHostDenied} =
     root.PageImageSaverHelpers || require('./extension_helpers.js');
 
   async function testReceiverConnection(settings, io = {}) {
@@ -111,7 +111,7 @@
                 const error = new Error('receiver request timed out');
                 error.name = 'AbortError';
                 reject(error);
-              }, io.timeoutMs ?? 10000);
+              }, io.timeoutMs ?? (extraHeaders['X-Capture-Path']?.includes('/videos/') ? 60000 : 10000));
             })
           ]);
         } catch (error) {
@@ -139,16 +139,20 @@
       failure.receiverTransportFailure = true;
       throw failure;
     };
+    let hostDenial = false;
     try {
       const already = await request('/v1/already', 'POST', JSON.stringify({identity: payload.identity}));
       if (already.complete === true) {
-        return {storage: 'receiver', status: 'already', captured_at: already.captured_at};
+        return {storage: 'receiver', status: 'already', captured_at: already.captured_at,
+          ...(Array.isArray(already.videos) ? {videos: already.videos, videoGaps: already.video_gaps || []} :
+            payload.videos ? {videoCoverage: 'unknown', videoGaps: payload.videoGaps || []} : {})};
       }
       if (io.verifyOnly === true) return {storage: 'receiver', status: 'missing'};
       let publication = null;
-      await exportProductCapture(payload, {
+      const record = await exportProductCapture(payload, {
         attemptId: io.attemptId,
-        fetchImage: io.fetchImage,
+        onVideoDenial: () => { hostDenial = true; },
+        fetchImage: io.fetchImage, fetchVideo: io.fetchVideo,
         saveBytes: async (filename, bytes) => {
           if (filename.endsWith('/complete.json')) {
             publication = await request('/v1/completion', 'POST', JSON.stringify({
@@ -163,12 +167,23 @@
             'X-Content-SHA256': digest});
         }
       });
-      return {storage: 'receiver', status: publication.status, captured_at: publication.captured_at};
+      return {storage: 'receiver', status: publication.status, captured_at: publication.captured_at,
+        ...(hostDenial ? {hostDenial: true} : {}),
+        ...(payload.videos ? {videos: record.evidence.videos, videoGaps: record.evidence.video_gaps} : {})};
     } catch (error) {
       if (io.verifyOnly === true) throw error;
+      if (hostDenial || error.hostDenial) return {storage: 'receiver', status: 'incomplete', hostDenial: true,
+        reason: 'video host denial; receiver completion failed; uploaded image evidence remains unverified', record: error.record, bundle: error.bundle};
       if (!error.receiverTransportFailure) throw error;
-      const record = await io.download();
-      return {storage: 'downloads', status: 'fallback', reason: 'receiver transport unavailable', record};
+      try {
+        const record = await io.download();
+        return {storage: 'downloads', status: 'fallback', reason: 'receiver transport unavailable', record,
+          ...(videoHostDenied({record}) ? {hostDenial: true} : {})};
+      } catch (failure) {
+        if (!failure.hostDenial) throw failure;
+        return {storage: 'downloads', status: 'incomplete', hostDenial: true,
+          reason: 'video host denial; Downloads completion failed', record: failure.record, bundle: failure.bundle};
+      }
     }
   }
 

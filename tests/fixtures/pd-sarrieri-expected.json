@@ -1,0 +1,104 @@
+[
+  {
+    "file": "primadonna-listing-20.html",
+    "url": "https://www.primadonna.com/en-us/lingerie?prod_pd-us_en-us%5Bpage%5D=20",
+    "kind": "listing",
+    "count": 622
+  },
+  {
+    "file": "primadonna-listing-1.html",
+    "url": "https://www.primadonna.com/en-us/lingerie",
+    "kind": "listing",
+    "count": 36
+  },
+  {
+    "file": "primadonna-0161811.html",
+    "url": "https://www.primadonna.com/en-us/p/primadonna-deauville-bras-black-0161811ZWA?imageType=catalog&queryID=fixture",
+    "canonical": "https://www.primadonna.com/en-us/p/primadonna-deauville-full-cup-bra-black-0161811ZWA",
+    "kind": "product",
+    "id": "0161811ZWA"
+  },
+  {
+    "file": "primadonna-0141886.html",
+    "url": "https://www.primadonna.com/en-us/p/primadonna-twist-first-night-bras-black-0141886ZWA?imageType=catalog&queryID=fixture",
+    "canonical": "https://www.primadonna.com/en-us/p/primadonna-twist-first-night-plunge-bra-black-0141886ZWA",
+    "kind": "product",
+    "id": "0141886ZWA"
+  },
+  {
+    "file": "sarrieri-feathers-of-swan-brazilian-brief-in-cream.html",
+    "url": "https://sarrieri.com/en-us/products/feathers-of-swan-brazilian-brief-in-cream",
+    "canonical": "https://sarrieri.com/en-us/products/feathers-of-swan-brazilian-brief-in-cream",
+    "kind": "product",
+    "id": "7332693508119",
+    "count": 1
+  },
+  {
+    "file": "sarrieri-feathers-of-a-swan-balconette-bra-in-cream.html",
+    "url": "https://sarrieri.com/en-us/products/feathers-of-a-swan-balconette-bra-in-cream",
+    "canonical": "https://sarrieri.com/en-us/products/feathers-of-a-swan-balconette-bra-in-cream",
+    "kind": "product",
+    "id": "7332690100247",
+    "count": 6
+  },
+  {
+    "file": "sarrieri-feathers-of-a-swan-suspender-belt-in-cream.html",
+    "url": "https://sarrieri.com/en-us/products/feathers-of-a-swan-suspender-belt-in-cream",
+    "canonical": "https://sarrieri.com/en-us/products/feathers-of-a-swan-suspender-belt-in-cream",
+    "kind": "product",
+    "id": "7332683251735",
+    "count": 1
+  },
+  {
+    "file": "sarrieri-gia-tanga-in-rose-opaline.html",
+    "url": "https://sarrieri.com/en-us/products/gia-tanga-in-rose-opaline",
+    "canonical": "https://sarrieri.com/en-us/products/gia-tanga-in-rose-opaline",
+    "kind": "product",
+    "id": "7633619746839",
+    "count": 1
+  },
+  {
+    "file": "sarrieri-listing-8.html",
+    "url": "https://sarrieri.com/en-us/collections/lingerie?page=8",
+    "kind": "listing",
+    "count": 285
+  },
+  {
+    "file": "sarrieri-listing-4.html",
+    "url": "https://sarrieri.com/en-us/collections/lingerie?page=4",
+    "kind": "listing",
+    "count": 144
+  },
+  {
+    "file": "sarrieri-royal-jewel-balconette-bra-in-cream-gold.html",
+    "url": "https://sarrieri.com/en-us/products/royal-jewel-balconette-bra-in-cream-gold",
+    "canonical": "https://sarrieri.com/en-us/products/royal-jewel-balconette-bra-in-cream-gold",
+    "kind": "product",
+    "id": "7403950047255",
+    "count": 11
+  },
+  {
+    "file": "sarrieri-villa-deste-balconette-bra-in-baby-blue.html",
+    "url": "https://sarrieri.com/en-us/products/villa-deste-balconette-bra-in-baby-blue",
+    "canonical": "https://sarrieri.com/en-us/products/villa-deste-balconette-bra-in-baby-blue",
+    "kind": "product",
+    "id": "8696116019223",
+    "count": 3
+  },
+  {
+    "file": "sarrieri-villa-deste-thong-in-baby-blue.html",
+    "url": "https://sarrieri.com/en-us/products/villa-deste-thong-in-baby-blue",
+    "canonical": "https://sarrieri.com/en-us/products/villa-deste-thong-in-baby-blue",
+    "kind": "product",
+    "id": "8696116740119",
+    "count": 3
+  },
+  {
+    "file": "sarrieri-villa-deste-underwired-bra-in-baby-blue.html",
+    "url": "https://sarrieri.com/en-us/products/villa-deste-underwired-bra-in-baby-blue",
+    "canonical": "https://sarrieri.com/en-us/products/villa-deste-underwired-bra-in-baby-blue",
+    "kind": "product",
+    "id": "8696115363863",
+    "count": 3
+  }
+]

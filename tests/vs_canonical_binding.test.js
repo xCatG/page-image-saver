@@ -88,7 +88,7 @@ for (const fixture of require('./fixtures/vs-unavailable-choices.json')) test(`i
     querySelector: selector => selector.includes('canonical') ? {href: fixture.canonical} : null,
     querySelectorAll: () => [{textContent: fixture.alert}]};
   sandbox.capturePageProduct = () => {throw Error('must not acquire substitute product');};
-  vm.runInNewContext(source.slice(source.indexOf('async function inspectTakeoverPage('), source.indexOf('// A site must be explicitly enabled')), sandbox);
+  vm.runInNewContext(source.slice(source.indexOf('function takeoverChallengePresent('), source.indexOf('// A site must be explicitly enabled')), sandbox);
   const result = await sandbox.inspectTakeoverPage({}, 'capture', 'product');
   assert.match(result.goneReason, /choice unavailable in region:/);
   assert.equal(result.url, fixture.queued);

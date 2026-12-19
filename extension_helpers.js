@@ -408,6 +408,163 @@
     throw new Error(`unsupported fetched image format: ${fetchedUrl.slice(0, 200)} (content type: ${contentType || 'unknown'})`);
   }
 
+  function* mp4Boxes(bytes, start, end) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    for (let offset = start; offset < end;) {
+      if (end - offset < 8) throw new Error('truncated MP4 box');
+      let size = view.getUint32(offset);
+      const type = String.fromCharCode(...bytes.subarray(offset + 4, offset + 8));
+      let header = 8;
+      if (size === 1) {
+        if (end - offset < 16) throw new Error('truncated MP4 box');
+        size = Number(view.getBigUint64(offset + 8)); header = 16;
+      } else if (size === 0) size = end - offset;
+      if (size < header || offset + size > end) throw new Error('invalid MP4 box size');
+      yield {type, start: offset + header, end: offset + size};
+      offset += size;
+    }
+  }
+
+  function mp4SampleDimensions(bytes, media, width, height) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let description = null;
+    for (const info of mp4Boxes(bytes, media.start, media.end)) {
+      if (info.type !== 'minf') continue;
+      for (const table of mp4Boxes(bytes, info.start, info.end)) {
+        if (table.type !== 'stbl') continue;
+        for (const child of mp4Boxes(bytes, table.start, table.end)) {
+          if (child.type !== 'stsd') continue;
+          if (description) throw new Error('ambiguous MP4 video sample descriptions');
+          description = child;
+        }
+      }
+    }
+    if (!description || description.end - description.start < 8 || view.getUint32(description.start) !== 0)
+      throw new Error('missing or invalid MP4 video sample descriptions');
+    const count = view.getUint32(description.start + 4);
+    let actual = 0;
+    for (const entry of mp4Boxes(bytes, description.start + 8, description.end)) {
+      actual++;
+      if (!/^(?:avc[13]|hvc1|hev1|vp0[89]|av01|mp4v)$/.test(entry.type) || entry.end - entry.start < 78)
+        throw new Error('invalid MP4 visual sample entry');
+      const sampleWidth = view.getUint16(entry.start + 24);
+      const sampleHeight = view.getUint16(entry.start + 26);
+      if (sampleWidth !== width || sampleHeight !== height)
+        throw new Error('MP4 sample dimensions differ from display track dimensions');
+    }
+    if (!count || actual !== count) throw new Error('invalid MP4 sample description count');
+  }
+
+  function validateMp4(bytes, rendition) {
+    if (!bytes.length || bytes.length > 128 * 1024 * 1024) throw new Error('invalid video byte count');
+    const boxes = mp4Boxes(bytes, 0, bytes.length);
+    const file = boxes.next().value;
+    if (!file || file.type !== 'ftyp' || file.end - file.start < 8 || (file.end - file.start) % 4)
+      throw new Error('invalid MP4 file type brand table');
+    let recognized = false;
+    for (let offset = file.start; offset < file.end; offset += 4) {
+      if (offset === file.start + 4) continue;
+      const brand = String.fromCharCode(...bytes.subarray(offset, offset + 4));
+      if (!/^[A-Za-z0-9 ]{4}$/.test(brand)) throw new Error('invalid MP4 file type brand table');
+      recognized ||= /^(?:isom|iso[2-9]|mp4[12]|avc1|hvc1|hev1|M4V |dash|cmf[cs])$/.test(brand);
+    }
+    if (!recognized) throw new Error('invalid MP4 file type brand table');
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let hasMedia = false, hasVideo = false;
+    for (const box of boxes) {
+      if (box.type === 'mdat' && box.end > box.start) hasMedia = true;
+      if (box.type !== 'moov') continue;
+      for (const track of mp4Boxes(bytes, box.start, box.end)) {
+        if (track.type !== 'trak') continue;
+        let header = null, handler = null, media = null;
+        for (const child of mp4Boxes(bytes, track.start, track.end)) {
+          if (child.type === 'tkhd') {
+            if (header) throw new Error('invalid MP4 track header');
+            header = child;
+          }
+          if (child.type === 'mdia') {
+            if (media) throw new Error('ambiguous MP4 track media');
+            media = child;
+            for (const sub of mp4Boxes(bytes, child.start, child.end)) {
+              if (sub.type !== 'hdlr') continue;
+              if (handler || sub.end - sub.start < 24) throw new Error('invalid MP4 track handler');
+              handler = sub;
+            }
+          }
+        }
+        if (!handler) throw new Error('invalid MP4 track handler');
+        if (String.fromCharCode(...bytes.subarray(handler.start + 8, handler.start + 12)) !== 'vide') continue;
+        if (!header) throw new Error('missing MP4 video track header');
+        const version = bytes[header.start];
+        if (header.end - header.start !== (version === 0 ? 84 : version === 1 ? 96 : -1))
+          throw new Error('invalid MP4 video track header');
+        const width = view.getUint32(header.end - 8) / 65536;
+        const height = view.getUint32(header.end - 4) / 65536;
+        if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0 ||
+            width > 1920 || height > 1080) throw new Error('MP4 video dimensions exceed 1080p or are invalid');
+        mp4SampleDimensions(bytes, media, width, height);
+        if (rendition && (width !== rendition.width || height !== rendition.height))
+          throw new Error('MP4 track dimensions differ from declared rendition');
+        hasVideo = true;
+      }
+    }
+    if (!hasMedia || !hasVideo) throw new Error('MP4 requires nonempty media data and a video track');
+  }
+
+  function nativeVideoUrl(raw, config) {
+    const url = new URL(raw);
+    const pattern = config?.product?.nativeVideoUrlPattern;
+    if (!config?.product?.videos || !pattern || url.protocol !== 'https:' || url.username || url.password ||
+        url.port || url.hash || !new RegExp(pattern).test(url.href))
+      throw new Error('native MP4 URL outside configured allowlist');
+    return url.href;
+  }
+
+  async function fetchNativeVideo(raw, config, fetcher = globalThis.fetch) {
+    const url = nativeVideoUrl(raw, config);
+    let response;
+    try {
+      response = await fetcher(url, {credentials: 'include', redirect: 'manual', signal: AbortSignal.timeout(60000)});
+    } catch (error) {
+      if (/redirect/i.test(`${error?.message || error} ${error?.cause?.message || error?.cause || ''}`))
+        throw new Error('video redirect denied', {cause: error});
+      throw error;
+    }
+    if (response.type === 'opaqueredirect' || response.redirected || (response.status >= 300 && response.status < 400))
+      throw new Error('video redirect denied');
+    let redirectedToChallenge = false;
+    const location = response.headers.get('location');
+    try { if (location) redirectedToChallenge = new URL(location, url).pathname.startsWith('/cdn-cgi/challenge-platform/'); } catch (_) {}
+    if (/\bchallenge\b/i.test(response.headers.get('cf-mitigated') || '') || redirectedToChallenge)
+      throw new Error('video challenge response header');
+    if (!response.ok) throw new Error(`video HTTP ${response.status}: ${url}`);
+    if (/^text\/html\b/i.test(response.headers.get('content-type') || ''))
+      throw new Error('video challenge response header');
+    if (Number(response.headers.get('content-length')) > 128 * 1024 * 1024) throw new Error('video exceeds byte limit');
+    const reader = response.body.getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+      while (true) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > 128 * 1024 * 1024) throw new Error('video exceeds byte limit');
+        chunks.push(value);
+      }
+    } finally { await reader.cancel(); }
+    const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
+    const prefix = new TextDecoder().decode(bytes.subarray(0, 8192)).trimStart();
+    if (prefix.startsWith('<') && /captcha|access denied|challenge-platform|verify you are human/i.test(prefix))
+      throw new Error('video challenge response');
+    return {bytes};
+  }
+
+  function videoHostDenied(result) {
+    return result?.hostDenial === true || (result?.videoGaps || result?.record?.evidence?.video_gaps || [])
+      .some(gap => gap.host_denial === true || /\b(403|429|captcha|challenge|video redirect denied)\b/i.test(gap.reason));
+  }
+
   async function exportProductCapture(payload, io) {
     const encode = value => new TextEncoder().encode(value);
     const identityHash = await captureSha256(encode(JSON.stringify(captureIdentityKey(payload.identity)) + '\n'));
@@ -441,9 +598,44 @@
         original_url: requested.original_url, fetched_url: fetchedUrl});
     }
     if (!images.length) throw new Error('no selected product images');
+    const videos = [], videoGaps = [...(payload.videoGaps || [])];
+    let hostDenial = false;
+    if (payload.videos) {
+      for (const [index, video] of payload.videos.entries()) {
+        try {
+          const fetched = await io.fetchVideo(video.source_url);
+          const bytes = fetched.bytes instanceof Uint8Array ? fetched.bytes : new Uint8Array(fetched.bytes);
+          validateMp4(bytes, video.rendition);
+          const path = `videos/${index}.mp4`;
+          const sha256 = await captureSha256(bytes);
+          await io.saveBytes(`${base}/${path}`, bytes);
+          videos.push({...video, path, sha256, bytes: bytes.byteLength});
+        } catch (error) {
+          const reason = String(error?.message || error);
+          hostDenial = /\b(403|429|captcha|challenge|video redirect denied)\b/i.test(reason);
+          videoGaps.push({...video, reason, ...(hostDenial ? {host_denial: true} : {})});
+          if (hostDenial) {
+            io.onVideoDenial?.();
+            for (const remaining of payload.videos.slice(index + 1))
+              videoGaps.push({...remaining, reason: 'video acquisition paused after denial'});
+            break;
+          }
+        }
+      }
+    }
     const completion = buildCaptureCompletion({identity: payload.identity, captured_at: payload.captured_at,
       scope: payload.scope, product: payload.product, html: htmlRef, jsonld: jsonldRef, images});
-    await io.saveBytes(`${base}/complete.json`, encode(JSON.stringify(completion)));
+    if (payload.videos) Object.assign(completion.evidence, {videos, video_gaps: videoGaps});
+    try {
+      await io.saveBytes(`${base}/complete.json`, encode(JSON.stringify(completion)));
+    } catch (error) {
+      if (hostDenial) {
+        error.hostDenial = true;
+        error.record = completion;
+        error.bundle = base;
+      }
+      throw error;
+    }
     return completion;
   }
 
@@ -1591,7 +1783,291 @@
     return {...captureProductEvidence(jsonld, microdata), facts, fact_source: 'microdata'};
   }
 
+  function primaDonnaId(value) {
+    try {
+      const url = new URL(value);
+      if (url.origin !== 'https://www.primadonna.com' || url.username || url.password) return null;
+      return url.pathname.match(/^\/en-us\/p\/[^/]+-(\d{7}[A-Z0-9]{3})$/)?.[1] || null;
+    } catch (_) { return null; }
+  }
+
+  function primaDonnaSameProduct(a, b) {
+    const id = primaDonnaId(a);
+    return !!id && id === primaDonnaId(b);
+  }
+
+  function primaDonnaListingState(doc, current, cards, queryIds) {
+    const states = [];
+    for (const script of doc.scripts) {
+      const match = script.textContent.trim().match(/^self\.__next_f\.push\((\[1,[\s\S]*\])\);?$/);
+      if (!match) continue;
+      let text;
+      try { text = JSON.parse(match[1])[1]; } catch (_) { continue; }
+      if (!text.includes('"filters":"categoryPageId:\\"Lingerie\\""')) continue;
+      for (const part of text.matchAll(/"nbHits":(\d+),"hitsPerPage":(\d+),"index":"prod_pd-us_en-us","page":0,"nbPages":(\d+)/g)) {
+        const query = text.slice(part.index + part[0].length, part.index + part[0].length + 4000).match(/"queryID":"([^"]+)"/);
+        states.push({total: Number(part[1]), size: Number(part[2]), pages: Number(part[3]), queryId: query?.[1]});
+      }
+    }
+    const state = states[0];
+    const batchCounts = new Map();
+    for (const id of queryIds) batchCounts.set(id, (batchCounts.get(id) || 0) + 1);
+    const main = doc.querySelector('main#maincontent');
+    const button = main?.querySelector('button[data-qa="show-more-button"]');
+    const valid = states.length === 1 && state.size === 36 && state.pages === Math.ceil(state.total / state.size) &&
+      current <= state.pages && queryIds[0] === state.queryId && batchCounts.size === current &&
+      [...batchCounts.values()].every((count, index) => count === Math.min(state.size, state.total - index * state.size)) &&
+      cards.length === Math.min(current * state.size, state.total) &&
+      (current === state.pages ? !button : !!button && !button.disabled);
+    return {settled: !!valid, terminal: !!valid && current === state.pages,
+      total: state?.total ?? null, batches: batchCounts.size, pages: state?.pages ?? null,
+      reason: valid ? null : 'Prima Donna grid does not reconcile with initial Algolia state and load-more control'};
+  }
+
+  function sarrieriListingState(doc, url, current, cards) {
+    const control = doc.querySelector('collection-load-more');
+    const button = control?.querySelector('button.js-btn-load-more');
+    const pager = doc.querySelector('nav.pagination[aria-label="Pagination"]');
+    const numbered = [...(pager?.querySelectorAll('[aria-label^="Page "]') || [])].map(node =>
+      Number(node.getAttribute('aria-label').match(/^Page (\d+)$/)?.[1])).filter(Number.isSafeInteger);
+    const last = Math.max(0, ...numbered);
+    let next = null;
+    try { next = new URL(button?.getAttribute('data-href'), url.href); } catch (_) {}
+    const hidden = control?.classList.contains('hidden') === true;
+    const valid = !!doc.querySelector('#product-grid') && !!button && !button.disabled &&
+      next?.origin === url.origin && next.pathname === url.pathname && current <= last &&
+      Number(next.searchParams.get('page')) === (hidden ? current : current + 1) &&
+      (hidden ? current === last && cards.length > (current - 1) * 36 && cards.length <= current * 36 :
+        current < last && cards.length === current * 36);
+    return {settled: !!valid, terminal: !!valid && hidden, pages: last,
+      reason: valid ? null : 'Sarrieri grid does not match the load-more control and pager'};
+  }
+
+  function cumulativeListing(doc, pageUrl, config) {
+    const url = new URL(pageUrl);
+    const {path, parameter} = config.listing.pagination;
+    if (url.origin !== 'https://' + config.domain || url.pathname !== path ||
+        [...url.searchParams.keys()].some(key => key !== parameter) || url.searchParams.getAll(parameter).length > 1)
+      throw new Error('Unexpected US lingerie listing URL');
+    const current = Number(url.searchParams.get(parameter) || 1);
+    if (!Number.isSafeInteger(current) || current < 1) throw new Error('Invalid listing page');
+    const queryIds = [];
+    const cards = [...doc.querySelectorAll(config.listing.productLinkSelector)].map(node => {
+      const product = new URL(node.href);
+      const productId = primaDonnaId(product.href);
+      if (product.origin !== url.origin || product.username || product.password ||
+          !(config.domain === 'www.primadonna.com' ? productId && productId === node.closest('article[data-qa="product-card"]')?.getAttribute('data-qa-product-id') :
+            /^\/en-us\/products\/[^/]+$/.test(product.pathname)))
+        throw new Error('Invalid US product link');
+      queryIds.push(product.searchParams.get('queryID'));
+      product.search = ''; product.hash = '';
+      return {url: product.href, card_text: node.textContent.replace(/\s+/g, ' ').trim() || node.getAttribute('aria-label') || ''};
+    });
+    const products = [...new Set(cards.map(card => card.url))];
+    const state = config.domain === 'www.primadonna.com'
+      ? primaDonnaListingState(doc, current, cards, queryIds)
+      : sarrieriListingState(doc, url, current, cards);
+    if (!cards.length || products.length !== cards.length || config.domain === 'www.primadonna.com' &&
+        (queryIds.some(id => !id) || new Set(products.map(primaDonnaId)).size !== products.length))
+      state.settled = state.terminal = false;
+    url.searchParams.set(parameter, String(current + 1));
+    return {products, cards, next: state.settled && !state.terminal ? url.href : null,
+      end: {type: 'cumulative-grid', current, ...state}};
+  }
+
+  function primaryMediaUrl(raw, base, pattern) {
+    const url = new URL(raw, base);
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash ||
+        !pattern.test(url.href)) throw productEvidenceError('Invalid primary media URL');
+    return url.href;
+  }
+
+  function primaDonnaDecember(doc, pageUrl, _config, readJsonLd) {
+    const fail = reason => { throw productEvidenceError('Prima Donna: ' + reason); };
+    const canonical = doc.querySelector('link[rel=canonical]')?.href;
+    const id = primaDonnaId(canonical);
+    if (!id || !primaDonnaSameProduct(pageUrl, canonical) || new URL(canonical).search || new URL(canonical).hash)
+      fail('US canonical identity mismatch');
+    const jsonld = readJsonLd();
+    const legacy = doc.querySelectorAll('script#__NEXT_DATA__');
+    if (legacy.length) {
+      if (legacy.length !== 1) fail('ambiguous legacy product data');
+      const {facts, images} = vandeveldeProduct(JSON.parse(legacy[0].textContent), canonical);
+      return {microdata: {name: facts.name, sku: facts.sku, productID: facts.product_id, color: facts.color,
+        offers: {price: facts.offers.price, priceCurrency: facts.offers.currency}, category: facts.category},
+        jsonld, images, videos: [], videoGaps: []};
+    }
+    if (doc.querySelector('meta[property="og:locale"]')?.content !== 'en-us') fail('US locale mismatch');
+    const groups = jsonld.filter(group => group?.['@type'] === 'ProductGroup' && group.productGroupID === id.slice(0, 7));
+    if (groups.length !== 1) fail('missing or ambiguous ProductGroup');
+    const group = groups[0];
+    const variants = (group.hasVariant || []).filter(item => item.productID === id);
+    if (variants.length !== 1) fail('missing or ambiguous current variant');
+    const variant = variants[0];
+    const variantUrl = new URL(variant.url);
+    if (variantUrl.origin !== new URL(canonical).origin || variantUrl.username || variantUrl.password ||
+        variantUrl.search || variantUrl.hash || '/en-us/p' + variantUrl.pathname !== new URL(canonical).pathname ||
+        variant.inProductGroupWithID !== group.productGroupID) fail('variant URL mismatch');
+    if (!variant.color?.trim() || !group.name?.trim() || variant.offers?.priceCurrency !== 'USD' ||
+        !Number.isFinite(variant.offers.price) || variant.offers.price < 0) fail('missing color, name or USD price');
+    const selected = [...doc.querySelectorAll('[data-qa="colors-item"][aria-pressed="true"]')];
+    const swatch = selected[0]?.closest('a');
+    if (selected.length !== 1 || !primaDonnaSameProduct(swatch?.href, canonical) ||
+        swatch.getAttribute('aria-label') !== variant.color ||
+        doc.querySelector('[data-qa="style-color"]')?.textContent.trim() !== variant.color ||
+        doc.querySelector('meta[property="og:url"]')?.content !== canonical)
+      fail('selected color differs from canonical product');
+    const gallery = doc.querySelector('[data-sentry-element="ProductImagesContainer"]');
+    if (!gallery || !Array.isArray(group.image) || !group.image.length) fail('missing primary gallery');
+    const pattern = /^https:\/\/(?:images\.ctfassets\.net|media\.lingeriestyling\.com)\//;
+    const imageUrl = raw => primaryMediaUrl(raw, canonical, pattern);
+    const mediaKey = raw => {
+      const url = new URL(imageUrl(raw));
+      if (url.hostname === 'images.ctfassets.net')
+        for (const key of ['fit', 'fm', 'q', 'w', 'h']) url.searchParams.delete(key);
+      url.searchParams.sort();
+      return url.href;
+    };
+    const variantMediaKeys = item => (Array.isArray(item.image) ? item.image :
+      typeof item.image === 'string' ? [item.image] : []).map(mediaKey);
+    const images = group.image.map(imageUrl);
+    const imageKeys = new Set(images.map(mediaKey));
+    const selectedKeys = new Set(variantMediaKeys(variant));
+    if (!group.name.trim().toLowerCase().endsWith(' ' + variant.color.trim().toLowerCase()) || !selectedKeys.size ||
+        ![...selectedKeys].every(key => imageKeys.has(key)))
+      fail('ProductGroup gallery does not bind the current color variant');
+    const rendered = [...gallery.querySelectorAll('img[srcset]:not([alt="Video | Primadonna"])')].map(img => {
+      const raw = img.getAttribute('srcset').trim().split(/\s+/)[0];
+      return mediaKey(raw);
+    });
+    const hero = primaryMediaUrl(doc.querySelector('meta[property="og:image"]')?.content, canonical, pattern);
+    const distinctRendered = [...new Set(rendered)];
+    const matches = distinctRendered.filter(url => imageKeys.has(url));
+    if (distinctRendered[0] !== mediaKey(hero) || matches.length < Math.min(2, imageKeys.size))
+      fail('rendered gallery does not match ProductGroup and canonical hero');
+    const otherColors = new Set(group.hasVariant.filter(item => item.productID !== id).flatMap(variantMediaKeys));
+    const boundImages = [...new Set([hero, ...images])];
+    const boundKeys = new Set(boundImages.map(mediaKey));
+    if ([...boundKeys, ...distinctRendered].some(key => otherColors.has(key) && !selectedKeys.has(key)))
+      fail('gallery contains another variant image without selected-variant sharing evidence');
+    const unbound = distinctRendered.filter(url => !boundKeys.has(url));
+    const videos = [];
+    const videoGaps = [];
+    for (const node of gallery.querySelectorAll('video[data-video-id], video-js[data-video-id]')) {
+      const video_id = node.dataset.videoId;
+      const poster_url = node.getAttribute('poster') || node.querySelector('video')?.getAttribute('poster') || null;
+      const prior = videoGaps.find(gap => gap.video_id === video_id);
+      if (prior) prior.poster_url ||= poster_url;
+      else videoGaps.push({provider: 'brightcove', video_id, poster_url, reason: 'no evidenced direct MP4 rendition'});
+    }
+    if (!videoGaps.length && gallery.querySelector('img[alt="Video | Primadonna"]'))
+      videoGaps.push({provider: 'brightcove', video_id: null, reason: 'primary video poster without bound video ID'});
+    const microdata = {name: group.name, productID: id, sku: group.productGroupID, color: variant.color,
+      offers: {price: String(variant.offers.price), priceCurrency: 'USD'}, category: group.category?.join(' / '),
+      url: canonical, unbound_rendered_images: unbound};
+    return {microdata, jsonld, images: boundImages, videos, videoGaps};
+  }
+
+  function sarrieriProduct(doc, pageUrl, _config, readJsonLd) {
+    const fail = reason => { throw productEvidenceError('Sarrieri: ' + reason); };
+    const canonical = doc.querySelector('link[rel=canonical]')?.href;
+    const page = new URL(pageUrl);
+    const script = doc.querySelector('script#back-in-stock-helper')?.textContent || '';
+    const match = script.match(/_BISConfig\.product\s*=\s*(\{[^\n]*\})\s*;/);
+    let product;
+    try { product = JSON.parse(match?.[1]); } catch (_) { fail('missing primary product JSON'); }
+    if (page.origin !== 'https://sarrieri.com' || page.pathname !== '/en-us/products/' + product.handle ||
+        canonical !== page.origin + page.pathname || !Number.isSafeInteger(product.id)) fail('US canonical identity mismatch');
+    const currencies = [...doc.scripts].flatMap(node => [...node.textContent.matchAll(/Shopify\.currency\s*=\s*(\{[^}]+\})/g)])
+      .map(match => { try { return JSON.parse(match[1]).active; } catch (_) { return null; } });
+    if (!currencies.length || currencies.some(currency => currency !== 'USD') ||
+        doc.querySelector('meta[property="og:price:currency"]')?.content !== 'USD' ||
+        Number(doc.querySelector('meta[property="og:price:amount"]')?.content) !== product.price / 100) fail('USD price mismatch');
+    const index = product.options?.indexOf('Color');
+    const colors = new Set(product.variants?.map(variant => variant.options?.[index]));
+    if (index < 0 || colors.size !== 1 || ![...colors][0]?.trim()) fail('ambiguous color identity');
+    if (!product.title?.trim() || !Number.isSafeInteger(product.price) || product.price < 0 ||
+        !doc.querySelector('product-media') || !Array.isArray(product.media)) fail('missing price or primary media');
+    const color = [...colors][0];
+    const selected = [...doc.querySelectorAll('input[name="options[Color]"]:checked')];
+    if (selected.length !== 1 || selected[0].value !== color ||
+        doc.querySelector('[data-option-name="Color"] [data-label]')?.textContent.trim() !== color)
+      fail('selected color differs from product JSON');
+    const pattern = /^https:\/\/sarrieri\.com\/cdn\/shop\/files\//;
+    const imageMedia = product.media.filter(item => item?.media_type === 'image');
+    const images = imageMedia.map(item => primaryMediaUrl(item.src, canonical, pattern));
+    const imageById = new Map(imageMedia.map((item, index) => [String(item.id), images[index]]));
+    if (!images.length || imageById.size !== images.length) fail('primary media images missing or ambiguous');
+    const observed = new Set();
+    const slides = doc.querySelectorAll('product-media .swiper-slide[data-media-id][data-media-type="image"]');
+    for (const slide of slides) {
+      const expected = imageById.get(slide.dataset.mediaId);
+      if (!expected) fail('rendered gallery contains an unknown media ID');
+      let matched = false;
+      for (const img of slide.querySelectorAll('img')) {
+        const sources = [img.currentSrc, img.getAttribute('src'), img.getAttribute('data-src'),
+          ...['srcset', 'data-srcset'].flatMap(key => (img.getAttribute(key) || '').split(',')
+            .map(value => value.trim().split(/\s+/)[0]))].filter(value => value && /^(https?:)?\/\//.test(value));
+        for (const source of sources) {
+          const actual = new URL(primaryMediaUrl(source, canonical, pattern));
+          actual.searchParams.delete('width');
+          if (actual.href !== expected) fail('rendered media URL differs from product JSON');
+          matched = true;
+        }
+      }
+      if (!matched) fail('rendered media URL missing');
+      observed.add(slide.dataset.mediaId);
+    }
+    if (observed.size !== imageById.size) fail('rendered gallery does not contain all primary image IDs');
+    const videos = [], videoGaps = [];
+    const videoIds = new Set([...doc.querySelectorAll('product-media [data-media-type="video"][data-media-id]')]
+      .map(node => node.dataset.mediaId));
+    for (const item of product.media) {
+      if (item?.media_type === 'image') continue;
+      if (typeof item?.media_type === 'string' && item.media_type !== 'video') continue;
+      try {
+        if (item?.media_type !== 'video' || !Array.isArray(item.sources)) throw new Error('malformed or missing native video sources');
+        const best = item.sources.filter(source => source?.format === 'mp4' &&
+          Number.isInteger(source.height) && source.height > 0 && source.height <= 1080 &&
+          Number.isInteger(source.width) && source.width > 0)
+          .sort((a,b) => b.height - a.height || b.width - a.width)[0];
+        if (!best) throw new Error('no MP4 rendition at or below 1080p');
+        if (!videoIds.has(String(item.id)))
+          throw new Error('native video is not bound to the primary gallery');
+        const source_url = nativeVideoUrl(new URL(best.url, canonical).href, _config);
+        if (!videos.some(video => video.source_url === source_url))
+          videos.push({source_url, rendition: {format: 'mp4', height: best.height, width: best.width}});
+      } catch (error) {
+        videoGaps.push({provider: 'shopify', video_id: item?.id == null ? null : String(item.id), reason: error.message});
+      }
+    }
+    const structuredVideoIds = new Set(product.media.filter(item => item?.media_type === 'video').map(item => String(item.id)));
+    for (const video_id of videoIds)
+      if (!structuredVideoIds.has(video_id)) videoGaps.push({provider: 'shopify', video_id, reason: 'rendered video missing primary product media evidence'});
+    const microdata = {name: product.title, productID: String(product.id), sku: null, color: [...colors][0],
+      offers: {price: (product.price / 100).toFixed(2), priceCurrency: 'USD'}, category: product.type,
+      vendor: product.vendor, url: canonical};
+    return {microdata, jsonld: readJsonLd(), images, videos, videoGaps};
+  }
+
+  function boundProductEvidence(reader, ...args) {
+    const {microdata, jsonld} = reader(...args);
+    const evidence = captureProductEvidence([], microdata);
+    return {...evidence, jsonld, facts: {...evidence.facts, category: microdata.category}};
+  }
+
   const siteHooks = {
+    'cumulative-listing': {inspectListing: cumulativeListing},
+    'primadonna-december': {
+      productEvidence: (...args) => boundProductEvidence(primaDonnaDecember, ...args),
+      documentGallery: (doc, config, pageUrl, readJsonLd) => primaDonnaDecember(doc, pageUrl, config, readJsonLd).images,
+      productVideos: primaDonnaDecember
+    },
+    'sarrieri-shopify': {
+      productEvidence: (...args) => boundProductEvidence(sarrieriProduct, ...args),
+      documentGallery: (doc, config, pageUrl, readJsonLd) => sarrieriProduct(doc, pageUrl, config, readJsonLd).images,
+      productVideos: sarrieriProduct
+    },
     'vtex-br': {
       productEvidence: vtexBrProductEvidence, scope: vtexBrScope,
       documentGallery(document, config, pageUrl, readJsonLd) {
@@ -1867,7 +2343,7 @@
     productEvidenceError, shirohatoProduct, shirohatoGallery, shirohatoListingUrl,
     liseCharmelGallery,
     liseCharmelListingProducts,
-    vandeveldeProduct, vtexBrScope, vtexBrPassiveCaptchaBadge,
+    primaDonnaSameProduct, vandeveldeProduct, vtexBrScope, vtexBrPassiveCaptchaBadge,
     bravissimoProduct, listingResultTotal, bareNecessitiesProduct, bareNecessitiesGallery,
     comparableUrl, sameDocumentUrl,
     victoriasSecretImage, victoriasSecretSameProductChoice, victoriasSecretUnavailableChoice,
@@ -1887,7 +2363,7 @@
     waitForAutoCaptureReady,
     recordCaptureFailure,
     buildCaptureCompletion,
-    exportProductCapture,
+    exportProductCapture, nativeVideoUrl, fetchNativeVideo, videoHostDenied,
     SETTINGS_KEY,
     CREDENTIALS_KEY,
     createSettingsStore,
