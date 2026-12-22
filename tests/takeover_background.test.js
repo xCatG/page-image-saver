@@ -836,6 +836,65 @@ test('listing challenge header, API HTML or challenge redirect persists despite 
   }
 });
 
+test('Prima Donna successful challenge-platform background script and same-host redirect do not pause the listing', async () => {
+  const b = bridge({catalogTakeoverRun:listingRun()});
+  const script = 'https://www.primadonna.com/cdn-cgi/challenge-platform/fixture.js';
+  const target = '/cdn-cgi/challenge-platform/redirected.js';
+  const {nav} = installListingMock(b,id=>{
+    dispatchListingHttp(b,{type:'main_frame',tabId:id,url:listingUrl,statusCode:200,
+      responseHeaders:[{name:'content-type',value:'text/html'}]});
+    dispatchListingHttp(b,{type:'script',tabId:id,url:script,statusCode:302,
+      responseHeaders:[{name:'location',value:target}]});
+    const completed = {type:'script',tabId:id,url:new URL(target,script).href,statusCode:200,
+      responseHeaders:[{name:'content-type',value:'application/javascript'}]};
+    dispatchListingHttp(b,completed);
+    for (const listener of b.webCompleted) listener(completed);
+  });
+  const result = await b.io.load(listingUrl,{expect:'listing'});
+  assert.equal(result.end?.settled,true);
+  assert.equal(await b.io.listingDenial(b.stored.catalogTakeoverRun),null);
+  assert.deepEqual(nav,[listingUrl]);
+});
+
+test('Prima Donna challenge-platform script classification retains denial evidence', async () => {
+  const script = 'https://www.primadonna.com/cdn-cgi/challenge-platform/fixture.js';
+  const target = '/cdn-cgi/challenge-platform/redirected.js';
+  const cases = [
+    ['403',{statusCode:403}],
+    ['429',{statusCode:429}],
+    ['unexpected status',{statusCode:503}],
+    ['explicit challenge',{responseHeaders:[{name:'CF-Mitigated',value:'challenge'}]}],
+    ['HTML',{responseHeaders:[{name:'Content-Type',value:'text/html; charset=utf-8'}]}],
+    ['navigation',{type:'main_frame'}],
+    ['iframe',{type:'sub_frame'}],
+    ['API',{type:'xmlhttprequest'}],
+    ['API host script',{url:'https://20myln4bdk-dsn.algolia.net/cdn-cgi/challenge-platform/fixture.js'}],
+    ['redirect into challenge path',{url:listingUrl,statusCode:302,responseHeaders:[{name:'location',value:target}]}],
+    ['redirect out of challenge path',{statusCode:302,responseHeaders:[{name:'location',value:'/other.js'}]}],
+    ['cross-host redirect',{statusCode:302,responseHeaders:[{name:'location',value:'https://sarrieri.com'+target}]}],
+    ...['main_frame','sub_frame','xmlhttprequest'].map(type=>[
+      type+' redirect',{type,statusCode:302,responseHeaders:[{name:'location',value:target}]}])
+  ];
+  for (const [label, overrides] of cases) {
+    const b = bridge({catalogTakeoverRun:listingRun()});
+    installListingMock(b,id=>dispatchListingHttp(b,{type:'script',tabId:id,url:script,statusCode:200,...overrides}));
+    const result = await b.io.load(listingUrl,{expect:'listing'});
+    assert.equal(result.kind,'challenge',label);
+    const denial = await b.io.listingDenial(b.stored.catalogTakeoverRun);
+    assert.equal(denial.status,[403,429].includes(overrides.statusCode)?overrides.statusCode:null,label);
+    assert.match(denial.reason,/listing (HTTP|challenge)/,label);
+  }
+});
+
+test('Sarrieri challenge-platform script still persists a denial', async () => {
+  const config = require('../site_config/sarrieri.com.json');
+  const run = {...listingRun(),domain:config.domain,config};
+  const b = bridge({catalogTakeoverRun:run,catalogTakeoverListingMonitor:{
+    domain:run.domain,startedAt:run.startedAt,tabId:7}});
+  dispatchListingHttp(b,{type:'script',tabId:7,url:'https://sarrieri.com/cdn-cgi/challenge-platform/fixture.js',statusCode:200});
+  assert.match((await b.io.listingDenial(run)).reason,/challenge/);
+});
+
 
 test('between-click owned DOM challenge is persisted and unrelated tab report is ignored', async () => {
   const b=bridge({catalogTakeoverRun:listingRun()});

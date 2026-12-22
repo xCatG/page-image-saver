@@ -102,10 +102,18 @@ function observeListingHttp(details) {
   const header = name => headers.find(value => value.name.toLowerCase() === name)?.value || '';
   const status = [403, 429].includes(details.statusCode) ? details.statusCode : null;
   const isChallengePath = path => path.startsWith('/cdn-cgi/challenge-platform/');
-  let redirectedToChallenge = false;
-  try { if (header('location')) redirectedToChallenge = isChallengePath(new URL(header('location'), url).pathname); } catch (_) {}
-  const challenge = /\bchallenge\b/i.test(header('cf-mitigated')) || redirectedToChallenge ||
-    isChallengePath(url.pathname) ||
+  const location = header('location');
+  let redirect = null;
+  try { if (location) redirect = new URL(location, url); } catch (_) {}
+  const redirectedToChallenge = redirect && isChallengePath(redirect.pathname);
+  const challengeHeader = /\bchallenge\b/i.test(header('cf-mitigated'));
+  // Prima Donna's intact product documents also load successful background
+  // scripts under this path, including same-origin redirects within the path.
+  const ordinaryScript = url.hostname === 'www.primadonna.com' && details.type === 'script' &&
+    isChallengePath(url.pathname) && [200, 302].includes(details.statusCode) &&
+    !challengeHeader && !/^\s*(text\/html|application\/xhtml\+xml)\b/i.test(header('content-type')) &&
+    (!location || redirectedToChallenge && redirect.origin === url.origin);
+  const challenge = challengeHeader || (!ordinaryScript && (redirectedToChallenge || isChallengePath(url.pathname))) ||
     url.hostname === listingApiHost && /^text\/html\b/i.test(header('content-type'));
   if (!status && !challenge) return;
   const reason = status ? `listing HTTP ${status} from ${url.hostname}` : `listing challenge from ${url.hostname}`;
