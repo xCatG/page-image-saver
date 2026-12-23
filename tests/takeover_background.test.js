@@ -737,6 +737,42 @@ test('structured PDP validation reaches runner through actual content inspection
 
 const listingConfig = require('../site_config/www.primadonna.com.json');
 
+test('Prima Donna gallery compares eservices renditions and keeps original URLs', () => {
+  const {productVideos} = require('../extension_helpers').siteHooks['primadonna-december'];
+  const url = 'https://www.primadonna.com/en-us/p/fixture-red-0542551PDA';
+  const hero = 'https://media.lingeriestyling.com/eservices/mocuto-0542551-red-2484769.jpg';
+  const photos = Array.from({length: 6}, (_, i) => `https://images.ctfassets.net/fixture/${i}.jpg`);
+  const selected = {productID: '0542551PDA', inProductGroupWithID: '0542551', color: 'red',
+    url: 'https://www.primadonna.com/fixture-red-0542551PDA', image: [photos[0], photos[3]],
+    offers: {price: 50, priceCurrency: 'USD'}};
+  const group = {'@type': 'ProductGroup', productGroupID: '0542551', name: 'Fixture red',
+    image: [...photos, hero], hasVariant: [selected]};
+  const check = (renderedHero, original = hero) => {
+    const resize = width => renderedHero + `?w=182&fit=fill&fm=avif&q=70&w=${width}`;
+    const rendered = [photos[0], resize(273), ...photos.slice(1), resize(364)];
+    const gallery = {querySelector: () => null, querySelectorAll: selector =>
+      selector === 'img[srcset]:not([alt="Video | Primadonna"])'
+        ? rendered.map(src => ({getAttribute: () => src + ' 480w'})) : []};
+    const nodes = {'link[rel=canonical]': {href: url}, 'meta[property="og:url"]': {content: url},
+      'meta[property="og:locale"]': {content: 'en-us'}, 'meta[property="og:image"]': {content: original},
+      '[data-qa="style-color"]': {textContent: 'red'}, '[data-sentry-element="ProductImagesContainer"]': gallery};
+    const doc = {querySelector: selector => nodes[selector] || null,
+      querySelectorAll: selector => selector === '[data-qa="colors-item"][aria-pressed="true"]'
+        ? [{closest: () => ({href: url, getAttribute: () => 'red'})}] : []};
+    return productVideos(doc, url, listingConfig, () => [group]);
+  };
+  const result = check(hero);
+  assert.deepEqual(result.images, [hero, ...photos]);
+  assert.deepEqual(result.microdata.unbound_rendered_images, []);
+  assert.throws(() => check(hero.replace('/eservices/', '/eservices/other/')), /hero_present=0/);
+  assert.throws(() => check(hero.replace('media.lingeriestyling.com', 'images.ctfassets.net')), /hero_present=0/);
+  assert.throws(() => check(hero, hero + '?color=white'), /hero_present=0/);
+  const outside = hero.replace('/eservices/', '/other/');
+  assert.throws(() => check(outside, outside), /hero_present=0/);
+  group.hasVariant.push({productID: '0542551ZWA', image: [hero + '?w=640']});
+  assert.throws(() => check(hero), /another variant image/);
+});
+
 test('Prima Donna gallery rejection reports counts through the exported run reason', async t => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'content_script.js'), 'utf8');
   const helpers = require('../extension_helpers');
