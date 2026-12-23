@@ -427,6 +427,7 @@ chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === TAKEOVER_ALARM) void tickAfterSettingsReady().catch(console.error);
 });
 chrome.runtime.onStartup.addListener(() => {
+  void initializeContextMenus();
   void tickAfterSettingsReady().catch(console.error);
 });
 let takeoverControlTail = Promise.resolve();
@@ -846,8 +847,9 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
       (namespace === 'local' && changes[settingsHelpers.CREDENTIALS_KEY])) invalidateSettings();
 });
 
-// Open settings page when extension is installed or updated
+// Initialize menus on install/update and open settings on fresh install only.
 chrome.runtime.onInstalled.addListener((details) => {
+  void initializeContextMenus();
   void tickAfterSettingsReady().catch(console.error);
   if (details.reason === 'install') {
     // Only open settings page on fresh install
@@ -858,39 +860,36 @@ chrome.runtime.onInstalled.addListener((details) => {
 // A worker can start without onStartup (including unpacked reload and updates).
 void tickAfterSettingsReady().catch(console.error);
 
-// Clear existing context menus to avoid duplicates
-chrome.contextMenus.removeAll(() => {
-  console.log('Removed all existing context menus');
-  
-  // Add a context menu item to open settings
-  chrome.contextMenus.create({
-    id: 'openSettings',
-    title: 'Settings',
-    contexts: ['action'] // Only show when clicking on extension icon
-  });
-  
-  // Add a retry uploads menu item
-  chrome.contextMenus.create({
-    id: 'retryUploads',
-    title: 'Retry Failed Uploads',
-    contexts: ['action'] // Only show when clicking on extension icon
-  });
-  
-  // Add a debug menu item to check download paths
-  chrome.contextMenus.create({
-    id: 'debugDownloadPath',
-    title: 'Debug: Show Download Location',
-    contexts: ['action'] // Only show when clicking on extension icon
-  });
-});
+// Browser menus survive service-worker suspension. Rebuild only on lifecycle
+// events, coalescing events while initialization is running or has succeeded.
+let contextMenusInitialized = false;
+async function initializeContextMenus() {
+  if (contextMenusInitialized) return;
+  contextMenusInitialized = true;
+  try {
+    await chromeCallback(callback => chrome.contextMenus.removeAll(callback));
+  } catch (error) {
+    contextMenusInitialized = false;
+    console.error('Failed to remove context menus:', error.message);
+    return;
+  }
 
-// If we're in Edge, add an Edge-specific option
-if (detectBrowser() === "Edge") {
-  chrome.contextMenus.create({
-    id: 'edgeFilenameMode',
-    title: 'Edge Mode: Always Show Save Dialog',
-    contexts: ['action']
-  });
+  const menus = [
+    {id: 'openSettings', title: 'Settings'},
+    {id: 'retryUploads', title: 'Retry Failed Uploads'},
+    {id: 'debugDownloadPath', title: 'Debug: Show Download Location'}
+  ];
+  if (detectBrowser() === 'Edge') {
+    menus.push({id: 'edgeFilenameMode', title: 'Edge Mode: Always Show Save Dialog'});
+  }
+  const results = await Promise.allSettled(menus.map(menu => chromeCallback(callback =>
+    chrome.contextMenus.create({...menu, contexts: ['action']}, callback))));
+  for (const [index, result] of results.entries()) {
+    if (result.status === 'rejected') {
+      contextMenusInitialized = false;
+      console.error(`Failed to create context menu ${menus[index].id}:`, result.reason.message);
+    }
+  }
 }
 
 // Handle context menu clicks
