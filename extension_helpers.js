@@ -1944,8 +1944,12 @@
     const heroKey = mediaKey(hero);
     const distinctRendered = [...new Set(rendered)];
     const matches = distinctRendered.filter(url => imageKeys.has(url));
-    if (!distinctRendered.includes(heroKey) || matches.length < Math.min(2, imageKeys.size))
-      fail('rendered gallery does not match ProductGroup and canonical hero');
+    const heroPresent = distinctRendered.includes(heroKey);
+    const requiredMatches = Math.min(2, imageKeys.size);
+    if (!heroPresent || matches.length < requiredMatches)
+      // Attach units to counts so 403/429 image counts cannot look like HTTP denial codes.
+      fail(`rendered gallery does not match ProductGroup and canonical hero (hero_present=${Number(heroPresent)}, ` +
+        `matches=${matches.length}img, required=${requiredMatches}img, rendered=${distinctRendered.length}img)`);
     const otherColors = new Set(group.hasVariant.filter(item => item.productID !== id).flatMap(variantMediaKeys));
     const styleColor = new RegExp(`(^|[^0-9])${id.slice(0, 7)}-([a-z_]+)`, 'i');
     const colorTag = raw => new URL(raw).pathname.split('/').pop().match(styleColor)?.[2].toLowerCase();
