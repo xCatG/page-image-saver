@@ -107,15 +107,25 @@ function observeListingHttp(details) {
   try { if (location) redirect = new URL(location, url); } catch (_) {}
   const redirectedToChallenge = redirect && isChallengePath(redirect.pathname);
   const challengeHeader = /\bchallenge\b/i.test(header('cf-mitigated'));
+  const contentTypes = headers.filter(value => value.name.toLowerCase() === 'content-type');
+  const locations = headers.filter(value => value.name.toLowerCase() === 'location');
+  const hasMitigation = headers.some(value => value.name.toLowerCase() === 'cf-mitigated');
+  const javascriptMime = contentTypes.length === 1 && typeof contentTypes[0].value === 'string' &&
+    contentTypes[0].binaryValue === undefined &&
+    /^[ \t]*(?:application|text)\/javascript(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*$/i.test(contentTypes[0].value);
+  const scriptRedirect = locations.length === 1 && typeof locations[0].value === 'string' &&
+    locations[0].binaryValue === undefined && location.length > 0 &&
+    !/[\s\\,\x00-\x1f\x7f]/.test(location) && !/%(?![0-9a-f]{2})/i.test(location) &&
+    redirectedToChallenge && redirect.origin === url.origin && !redirect.username && !redirect.password;
   // Prima Donna's intact product documents also load successful background
   // scripts under this path, including same-origin redirects within the path.
-  const ordinaryScript = url.hostname === 'www.primadonna.com' && details.type === 'script' &&
-    isChallengePath(url.pathname) && [200, 302].includes(details.statusCode) &&
-    !challengeHeader && !/^\s*(text\/html|application\/xhtml\+xml)\b/i.test(header('content-type')) &&
-    (!location || redirectedToChallenge && redirect.origin === url.origin);
+  // Missing or contradictory response evidence must preserve the stop.
+  const ordinaryScript = url.origin === 'https://www.primadonna.com' && details.type === 'script' &&
+    isChallengePath(url.pathname) && !hasMitigation &&
+    (details.statusCode === 200 && javascriptMime && locations.length === 0 ||
+      details.statusCode === 302 && scriptRedirect && (contentTypes.length === 0 || javascriptMime));
   // The saved intact product page also received a plain-text platform XHR.
   // Require unambiguous response headers before classifying it as ordinary.
-  const contentTypes = headers.filter(value => value.name.toLowerCase() === 'content-type');
   const ordinaryXhr = url.origin === 'https://www.primadonna.com' && details.type === 'xmlhttprequest' &&
     isChallengePath(url.pathname) && details.statusCode === 200 &&
     contentTypes.length === 1 && typeof contentTypes[0].value === 'string' &&

@@ -847,8 +847,10 @@ test('Prima Donna successful challenge-platform background script and same-host 
   const {nav} = installListingMock(b,id=>{
     dispatchListingHttp(b,{type:'main_frame',tabId:id,url:listingUrl,statusCode:200,
       responseHeaders:[{name:'content-type',value:'text/html'}]});
-    dispatchListingHttp(b,{type:'script',tabId:id,url:script,statusCode:302,
-      responseHeaders:[{name:'location',value:target}]});
+    const redirected = {type:'script',tabId:id,url:script,statusCode:302,
+      responseHeaders:[{name:'location',value:target}]};
+    dispatchListingHttp(b,redirected);
+    for (const listener of b.webCompleted) listener(redirected);
     const completed = {type:'script',tabId:id,url:new URL(target,script).href,statusCode:200,
       responseHeaders:[{name:'content-type',value:'application/javascript'}]};
     dispatchListingHttp(b,completed);
@@ -958,6 +960,65 @@ test('Prima Donna challenge-platform script classification retains denial eviden
     assert.match(denial.reason,/listing (HTTP|challenge)/,label);
   }
 });
+
+for (const event of ['webHeaders','webCompleted']) {
+  test(`Prima Donna script classification stops on uncertain response evidence (${event})`, async () => {
+    const url = 'https://www.primadonna.com/cdn-cgi/challenge-platform/fixture.js';
+    const js = {name:'Content-Type',value:'application/javascript'};
+    const location = {name:'Location',value:'/cdn-cgi/challenge-platform/redirected.js'};
+    const cases = [
+      ['missing headers',{responseHeaders:undefined}],
+      ['missing MIME',{responseHeaders:[]}],
+      ['missing MIME value',{responseHeaders:[{name:'Content-Type'}]}],
+      ['binary MIME',{responseHeaders:[{name:'Content-Type',binaryValue:[0]}]}],
+      ['mixed MIME representation',{responseHeaders:[{...js,binaryValue:[0]}]}],
+      ['duplicate MIME',{responseHeaders:[js,js]}],
+      ['conflicting MIME',{responseHeaders:[js,{name:'content-type',value:'text/html'}]}],
+      ...['text/plain','application/json','application/javascriptx','application/javascript, text/html',
+        'application/javascript; charset=', 'application/javascript; charset=unknown',
+        'application/javascript\n'].map(value=>[value,{responseHeaders:[{name:'Content-Type',value}]}]),
+      ['location on 200',{responseHeaders:[js,location]}],
+      ['empty location on 200',{responseHeaders:[js,{name:'Location',value:''}]}],
+      ['non-HTTPS',{url:url.replace('https:','http:')}],
+      ['alternate port',{url:url.replace('.com/','.com:8443/')}],
+      ...['', 'other', 'challenge'].map(value=>[
+        `mitigation ${value}`,{responseHeaders:[js,{name:'CF-Mitigated',value}]}]),
+      ['duplicate mitigation',{responseHeaders:[js,{name:'CF-Mitigated',value:''},
+        {name:'cf-mitigated',value:'challenge'}]}],
+      ['binary mitigation',{responseHeaders:[js,{name:'CF-Mitigated',binaryValue:[0]}]}],
+      ...[
+        ['missing location',[]],
+        ['empty location',[{name:'Location',value:''}]],
+        ['malformed location',[{name:'Location',value:'https://['}]],
+        ['malformed escape',[{name:'Location',value:location.value + '%'}]],
+        ['embedded whitespace',[{name:'Location',value:location.value + '\t'}]],
+        ['backslash location',[{name:'Location',value:location.value.replace('/redirected','\\redirected')}]],
+        ['credentials in location',[{name:'Location',value:url.replace('https://','https://user@')}]],
+        ['binary location',[{name:'Location',binaryValue:[0]}]],
+        ['mixed location representation',[{...location,binaryValue:[0]}]],
+        ['duplicate location',[location,location]],
+        ['conflicting location',[location,{name:'location',value:'/other.js'}]],
+        ['combined locations',[{name:'Location',value:location.value + ', /other.js'}]],
+        ['duplicate redirect MIME',[location,js,js]],
+        ['conflicting redirect MIME',[location,js,{name:'content-type',value:'text/html'}]],
+        ['binary redirect MIME',[location,{name:'Content-Type',binaryValue:[0]}]],
+        ['missing redirect MIME value',[location,{name:'Content-Type'}]],
+        ['HTML redirect MIME',[location,{name:'Content-Type',value:'text/html'}]],
+        ['non-JavaScript redirect MIME',[location,{name:'Content-Type',value:'text/plain'}]],
+        ['redirect mitigation',[location,{name:'CF-Mitigated',value:''}]]
+      ].map(([label,responseHeaders])=>[label,{statusCode:302,responseHeaders}])
+    ];
+    for (const [label,overrides] of cases) {
+      const b = bridge({catalogTakeoverRun:listingRun()});
+      const observe = b[event].find(listener=>listener.registration.filter?.urls.includes('https://www.primadonna.com/*'));
+      installListingMock(b,id=>observe({type:'script',tabId:id,url,statusCode:200,
+        responseHeaders:[js],...overrides}));
+      const result = await b.io.load(listingUrl,{expect:'listing'});
+      assert.equal(result.kind,'challenge',label);
+      assert.match((await b.io.listingDenial(b.stored.catalogTakeoverRun)).reason,/listing challenge/,label);
+    }
+  });
+}
 
 test('Sarrieri challenge-platform script and plain-text XHR still persist a denial', async () => {
   const config = require('../site_config/sarrieri.com.json');
