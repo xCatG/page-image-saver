@@ -7,7 +7,7 @@ const vm = require('node:vm');
 const receiver = {enabled: true, url: 'http://127.0.0.1:8765', token: 'test-token'};
 const productUrl = 'https://shop.example.test/bra-black';
 
-function bridge(status = 'running') {
+function bridge(status = 'running', {userAgent = 'Chrome', menuBrowser} = {}) {
   const startup = [];
   const installed = [];
   const settingsChanges = [];
@@ -54,7 +54,7 @@ function bridge(status = 'running') {
       onChanged: event(settingsChanges)
     },
     notifications: {create(notice) {notices.push(notice);}},
-    contextMenus: {removeAll(callback) { callback(); }, create() {}, onClicked: passive()},
+    contextMenus: {removeAll(callback) { callback(); }, create(_item, callback) { callback?.(); }, onClicked: passive()},
     action: {onClicked: passive()}, commands: {onCommand: passive()},
     scripting: {executeScript: async () => []},
     tabs: {onRemoved: passive(), onUpdated: passive(),
@@ -64,9 +64,10 @@ function bridge(status = 'running') {
       query() {}, captureVisibleTab() {}},
     downloads: {search(_query, callback) { callback([]); }}
   };
+  if (menuBrowser) chrome.contextMenus = menuBrowser.attach(chrome);
   const sandbox = {chrome, URL, Date, Promise, Blob, Uint8Array, ArrayBuffer, atob, btoa,
     putCloudObject: async () => { throw new Error('S3 upload request failed'); },
-    navigator: {userAgent: 'Chrome'},
+    navigator: {userAgent},
     PageImageSaverHelpers: require('../extension_helpers.js'),
     PageImageSaverReceiverTransport: require('../receiver_transport.js'),
     PageImageSaverTakeover: require('../takeover_runner.js'),
@@ -75,7 +76,7 @@ function bridge(status = 'running') {
       return {ok: true, status: 200,
         json: async () => ({complete: true, captured_at: '2026-09-29T12:00:00Z'})};
     },
-    console: {log() {}, warn() {}, error(error) { errors.push(error); }},
+    console: {log() {}, warn() {}, error(...args) { errors.push(args.length === 1 ? args[0] : args.join(' ')); }},
     setTimeout() { return 1; }, clearTimeout() {}
   };
   sandbox.globalThis = sandbox;
@@ -323,4 +324,148 @@ test('an enabled receiver without a device-local token blocks capture, start and
   assert.deepEqual(b.requests, []);
   assert.deepEqual(b.createdTabs, []);
   assert.equal(b.stored.catalogTakeoverRun.status, 'paused');
+});
+
+// Menu state belongs to the browser and survives a service-worker restart.
+// Complete the API calls explicitly so lifecycle events can race their callbacks.
+function menuBrowser() {
+  const items = new Map();
+  const pending = [];
+  const uncheckedErrors = [];
+  const clicks = [];
+  return {
+    items, pending, uncheckedErrors, clicks,
+    attach(chrome) {
+      function complete(callback, error) {
+        let read = false;
+        Object.defineProperty(chrome.runtime, 'lastError', {
+          configurable: true,
+          get() { read = true; return error ? {message: error} : null; }
+        });
+        try { callback?.(); }
+        finally {
+          Object.defineProperty(chrome.runtime, 'lastError', {value: null, writable: true, configurable: true});
+          if (error && !read) uncheckedErrors.push(error);
+        }
+      }
+      return {
+        removeAll(callback) {
+          pending.push({id: 'removeAll', finish(error) {
+            if (!error) items.clear();
+            complete(callback, error);
+          }});
+        },
+        create(item, callback) {
+          pending.push({id: item.id, finish(error) {
+            if (items.has(item.id)) error ||= `Cannot create item with duplicate id ${item.id}`;
+            if (!error) items.set(item.id, JSON.parse(JSON.stringify(item)));
+            complete(callback, error);
+          }});
+        },
+        onClicked: {addListener(listener) { clicks.push(listener); }}
+      };
+    },
+    finish(error) { pending.shift().finish(error); },
+    async drain(b) {
+      while (pending.length) {
+        this.finish();
+        await b.flush();
+      }
+    }
+  };
+}
+
+const commonMenuItems = [
+  ['openSettings', 'Settings'],
+  ['retryUploads', 'Retry Failed Uploads'],
+  ['debugDownloadPath', 'Debug: Show Download Location']
+];
+
+for (const edge of [false, true]) {
+  test(`${edge ? 'Edge' : 'Chrome'} menus initialize once per lifecycle and survive worker wakes`, async () => {
+    const browser = menuBrowser();
+    const options = {menuBrowser: browser, userAgent: edge ? 'Chrome Edg/123' : 'Chrome'};
+    const b = bridge('paused', options);
+    assert.deepEqual(browser.pending.map(call => call.id), [], 'worker boot must preserve browser menus');
+    b.installed[0]({reason: 'install'});
+    b.installed[0]({reason: 'update'});
+    b.startup[0]();
+    assert.deepEqual(browser.pending.map(call => call.id), ['removeAll']);
+    assert.deepEqual(b.createdTabs.map(tab => tab.url), ['settings.html']);
+    browser.finish();
+    await b.flush();
+    b.installed[0]({reason: 'update'});
+    b.startup[0]();
+    await browser.drain(b);
+    const expected = edge ? [...commonMenuItems, ['edgeFilenameMode', 'Edge Mode: Always Show Save Dialog']] : commonMenuItems;
+    assert.deepEqual([...browser.items.values()], expected.map(([id, title]) => ({id, title, contexts: ['action']})));
+    assert.deepEqual(browser.uncheckedErrors, []);
+    assert.deepEqual(b.errors, []);
+    b.startup[0]();
+    b.installed[0]({reason: 'update'});
+    assert.deepEqual(browser.pending.map(call => call.id), []);
+
+    const wake = bridge('paused', options);
+    assert.deepEqual(browser.pending.map(call => call.id), []);
+    assert.deepEqual(wake.createdTabs, []);
+    assert.equal(browser.clicks.length, 2);
+    browser.clicks.at(-1)({menuItemId: 'openSettings'});
+    assert.deepEqual(wake.createdTabs.map(tab => tab.url), ['settings.html']);
+    if (edge) {
+      browser.clicks.at(-1)({menuItemId: 'edgeFilenameMode'});
+      assert.equal(wake.stored.edgeMode, true);
+      assert.equal(wake.notices.at(-1).title, 'Edge Save Mode');
+    }
+  });
+}
+
+test('browser startup and extension update restore menus without opening settings', async () => {
+  const browser = menuBrowser();
+  const startup = bridge('paused', {menuBrowser: browser});
+  startup.startup[0]();
+  await browser.drain(startup);
+  assert.deepEqual([...browser.items.keys()], commonMenuItems.map(([id]) => id));
+  assert.deepEqual(startup.createdTabs, []);
+  const update = bridge('paused', {menuBrowser: browser});
+  update.installed[0]({reason: 'update'});
+  await browser.drain(update);
+  assert.deepEqual([...browser.items.keys()], commonMenuItems.map(([id]) => id));
+  assert.deepEqual(browser.uncheckedErrors, []);
+  assert.deepEqual(update.createdTabs, []);
+});
+
+test('menu removal failure is reported, leaves menus intact, and allows a later lifecycle retry', async () => {
+  const browser = menuBrowser();
+  browser.items.set('existing', {});
+  const b = bridge('paused', {menuBrowser: browser});
+  b.installed[0]({reason: 'update'});
+  browser.finish('remove denied');
+  await b.flush();
+  assert.deepEqual(browser.pending.map(call => call.id), []);
+  assert.deepEqual([...browser.items.keys()], ['existing']);
+  assert.deepEqual(browser.uncheckedErrors, []);
+  assert.match(String(b.errors[0]), /remove denied/);
+  b.startup[0]();
+  await browser.drain(b);
+  assert.deepEqual([...browser.items.keys()], commonMenuItems.map(([id]) => id));
+});
+
+test('menu creation failure is reported, and retry waits for every outstanding creation', async () => {
+  const browser = menuBrowser();
+  const b = bridge('paused', {menuBrowser: browser});
+  b.installed[0]({reason: 'update'});
+  browser.finish();
+  await b.flush();
+  browser.finish('invalid menu configuration');
+  await b.flush();
+  b.startup[0]();
+  assert.ok(browser.pending.length > 0);
+  assert.ok(browser.pending.every(call => call.id !== 'removeAll'));
+  await browser.drain(b);
+  assert.deepEqual(browser.uncheckedErrors, []);
+  assert.match(String(b.errors[0]), /openSettings.*invalid menu configuration/);
+  assert.deepEqual([...browser.items.keys()], ['retryUploads', 'debugDownloadPath']);
+  b.installed[0]({reason: 'update'});
+  await browser.drain(b);
+  assert.deepEqual([...browser.items.keys()], commonMenuItems.map(([id]) => id));
 });
