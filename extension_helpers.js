@@ -1925,6 +1925,8 @@
       const url = new URL(imageUrl(raw));
       if (url.hostname === 'images.ctfassets.net')
         for (const key of ['fit', 'fm', 'q', 'w', 'h']) url.searchParams.delete(key);
+      else if (url.hostname === 'media.lingeriestyling.com' && url.pathname.startsWith('/eservices/'))
+        for (const key of ['fit', 'fm', 'q', 'w']) url.searchParams.delete(key);
       url.searchParams.sort();
       return url.href;
     };

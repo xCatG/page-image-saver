@@ -44,8 +44,11 @@ colour variant is rejected unless the selected variant independently lists
 the same image. Original group images plus the current canonical Open Graph hero are
 captured. Additional unbound rendered image URLs are recorded in the product
 evidence's `microdata.unbound_rendered_images`; they are excluded from capture.
-Contentful presentation parameters are removed for cross-checking rendered
-images. Brightcove posters and recommendations are excluded from the image gallery.
+For comparison only, the extension ignores Contentful presentation parameters
+and, since 1.0.34, `fit`, `fm`, `q` and all `w` values on
+`media.lingeriestyling.com/eservices/` images. The host, full path and remaining
+parameters must match. Downloads keep the original URLs. Brightcove posters
+and recommendations are excluded from the image gallery.
 
 When a Prima Donna run reports a gallery mismatch, save the run JSON before
 reloading the extension. Starting with 1.0.33, the failed product's `reason`
