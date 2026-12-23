@@ -807,6 +807,10 @@ test('denial between settled pages survives worker restart and denies click perm
   assert.equal((await b.io.load(listingNext,{expect:'listing'})).status,403);
   assert.deepEqual(initial.clicks,[]);
   assert.equal((await b.io.listingDenial(run)).status,403);
+  dispatchListingHttp(b,{type:'xmlhttprequest',tabId:id,
+    url:'https://www.primadonna.com/cdn-cgi/challenge-platform/fixture',statusCode:200,
+    responseHeaders:[{name:'content-type',value:'text/plain'}]});
+  assert.equal((await b.io.listingDenial(run)).status,403);
   const restarted = bridge(b.stored);
   restarted.tab.id=id;restarted.tab.url=listingUrl;restarted.tab.status='complete';
   const afterRestart=installListingMock(restarted);
@@ -856,6 +860,75 @@ test('Prima Donna successful challenge-platform background script and same-host 
   assert.deepEqual(nav,[listingUrl]);
 });
 
+test('Prima Donna successful plain-text platform XHR does not pause the listing', async () => {
+  for (const contentType of ['text/plain', 'Text/Plain; Charset=UTF-8', 'text/plain; charset="UtF-8"']) {
+    const b = bridge({catalogTakeoverRun:listingRun()});
+    const {nav} = installListingMock(b,id=>{
+      dispatchListingHttp(b,{type:'main_frame',tabId:id,url:listingUrl,statusCode:200,
+        responseHeaders:[{name:'content-type',value:'text/html'}]});
+      const completed = {type:'xmlhttprequest',tabId:id,
+        url:'https://www.primadonna.com/cdn-cgi/challenge-platform/fixture',statusCode:200,
+        responseHeaders:[{name:'Content-Type',value:contentType}]};
+      dispatchListingHttp(b,completed);
+      for (const listener of b.webCompleted) listener(completed);
+    });
+    const result = await b.io.load(listingUrl,{expect:'listing'});
+    assert.equal(result.end?.settled,true,contentType);
+    assert.equal(await b.io.listingDenial(b.stored.catalogTakeoverRun),null,contentType);
+    assert.deepEqual(nav,[listingUrl]);
+  }
+});
+
+test('Prima Donna platform XHR classification retains denial evidence at headers and completion', async () => {
+  const url = 'https://www.primadonna.com/cdn-cgi/challenge-platform/fixture';
+  const plain = {name:'Content-Type',value:'text/plain'};
+  const cases = [
+    ['403',{statusCode:403}],
+    ['429',{statusCode:429}],
+    ['503',{statusCode:503}],
+    ['redirect',{statusCode:302,responseHeaders:[plain,{name:'Location',value:url}]}],
+    ['location on 200',{responseHeaders:[plain,{name:'Location',value:url}]}],
+    ['empty location',{responseHeaders:[plain,{name:'location',value:''}]}],
+    ['malformed location',{responseHeaders:[plain,{name:'location',value:'https://['}]}],
+    ['mitigated',{responseHeaders:[plain,{name:'CF-Mitigated',value:'challenge'}]}],
+    ['other mitigation',{responseHeaders:[plain,{name:'cf-mitigated',value:'other'}]}],
+    ['empty mitigation',{responseHeaders:[plain,{name:'cf-mitigated',value:''}]}],
+    ['missing headers',{responseHeaders:undefined}],
+    ['missing content type',{responseHeaders:[]}],
+    ['missing value',{responseHeaders:[{name:'Content-Type'}]}],
+    ['binary value',{responseHeaders:[{name:'Content-Type',binaryValue:[0]}]}],
+    ['ambiguous value',{responseHeaders:[{...plain,binaryValue:[0]}]}],
+    ['duplicate plain',{responseHeaders:[plain,{name:'content-type',value:'text/plain'}]}],
+    ['duplicate HTML',{responseHeaders:[plain,{name:'content-type',value:'text/html'}]}],
+    ...['text/html','application/xhtml+xml','application/json','text/plainx','text/plain, text/html',
+      'text/plain; charset=', 'text/plain; charset="utf-8','text/plain; charset=unknown',
+      'text/plain; charset=iso-8859-1','text/plain; nonsense','text/plain\n'].map(value=>[
+      value,{responseHeaders:[{name:'Content-Type',value}]}]),
+    ['document',{type:'main_frame'}],
+    ['iframe',{type:'sub_frame'}],
+    ['API host',{url:'https://20myln4bdk-dsn.algolia.net/cdn-cgi/challenge-platform/fixture'}],
+    ['non-HTTPS',{url:url.replace('https:','http:')}],
+    ['alternate port',{url:url.replace('.com/','.com:8443/')}],
+    ['redirect into path',{url:listingUrl,statusCode:302,responseHeaders:[plain,{name:'location',value:url}]}]
+  ];
+  for (const event of ['webHeaders','webCompleted']) {
+    for (const [label,overrides] of cases) {
+      const b = bridge({catalogTakeoverRun:listingRun()});
+      // Invoke the registered monitor directly to test its own origin check,
+      // independently of the browser's request URL filter.
+      const observe = b[event].find(listener=>listener.registration.filter?.urls.includes('https://www.primadonna.com/*'));
+      installListingMock(b,id=>observe({type:'xmlhttprequest',tabId:id,url,statusCode:200,
+        responseHeaders:[plain],...overrides}));
+      const result = await b.io.load(listingUrl,{expect:'listing'});
+      const context = `${event}: ${label}`;
+      assert.equal(result.kind,'challenge',context);
+      const denial = await b.io.listingDenial(b.stored.catalogTakeoverRun);
+      assert.equal(denial.status,[403,429].includes(overrides.statusCode)?overrides.statusCode:null,context);
+      assert.match(denial.reason,/listing (HTTP|challenge)/,context);
+    }
+  }
+});
+
 test('Prima Donna challenge-platform script classification retains denial evidence', async () => {
   const script = 'https://www.primadonna.com/cdn-cgi/challenge-platform/fixture.js';
   const target = '/cdn-cgi/challenge-platform/redirected.js';
@@ -886,13 +959,16 @@ test('Prima Donna challenge-platform script classification retains denial eviden
   }
 });
 
-test('Sarrieri challenge-platform script still persists a denial', async () => {
+test('Sarrieri challenge-platform script and plain-text XHR still persist a denial', async () => {
   const config = require('../site_config/sarrieri.com.json');
   const run = {...listingRun(),domain:config.domain,config};
-  const b = bridge({catalogTakeoverRun:run,catalogTakeoverListingMonitor:{
-    domain:run.domain,startedAt:run.startedAt,tabId:7}});
-  dispatchListingHttp(b,{type:'script',tabId:7,url:'https://sarrieri.com/cdn-cgi/challenge-platform/fixture.js',statusCode:200});
-  assert.match((await b.io.listingDenial(run)).reason,/challenge/);
+  for (const type of ['script','xmlhttprequest']) {
+    const b = bridge({catalogTakeoverRun:run,catalogTakeoverListingMonitor:{
+      domain:run.domain,startedAt:run.startedAt,tabId:7}});
+    dispatchListingHttp(b,{type,tabId:7,url:'https://sarrieri.com/cdn-cgi/challenge-platform/fixture.js',statusCode:200,
+      responseHeaders:type === 'xmlhttprequest' ? [{name:'content-type',value:'text/plain'}] : undefined});
+    assert.match((await b.io.listingDenial(run)).reason,/challenge/,type);
+  }
 });
 
 

@@ -113,7 +113,16 @@ function observeListingHttp(details) {
     isChallengePath(url.pathname) && [200, 302].includes(details.statusCode) &&
     !challengeHeader && !/^\s*(text\/html|application\/xhtml\+xml)\b/i.test(header('content-type')) &&
     (!location || redirectedToChallenge && redirect.origin === url.origin);
-  const challenge = challengeHeader || (!ordinaryScript && (redirectedToChallenge || isChallengePath(url.pathname))) ||
+  // The saved intact product page also received a plain-text platform XHR.
+  // Require unambiguous response headers before classifying it as ordinary.
+  const contentTypes = headers.filter(value => value.name.toLowerCase() === 'content-type');
+  const ordinaryXhr = url.origin === 'https://www.primadonna.com' && details.type === 'xmlhttprequest' &&
+    isChallengePath(url.pathname) && details.statusCode === 200 &&
+    contentTypes.length === 1 && typeof contentTypes[0].value === 'string' &&
+    contentTypes[0].binaryValue === undefined &&
+    /^[ \t]*text\/plain(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*$/i.test(contentTypes[0].value) &&
+    !headers.some(value => ['location', 'cf-mitigated'].includes(value.name.toLowerCase()));
+  const challenge = challengeHeader || (!ordinaryScript && !ordinaryXhr && (redirectedToChallenge || isChallengePath(url.pathname))) ||
     url.hostname === listingApiHost && /^text\/html\b/i.test(header('content-type'));
   if (!status && !challenge) return;
   const reason = status ? `listing HTTP ${status} from ${url.hostname}` : `listing challenge from ${url.hostname}`;
