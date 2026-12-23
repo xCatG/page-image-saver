@@ -74,6 +74,12 @@ from the listing API and recognized listing DOM challenges persist a denial
 for the run across worker restarts. A fresh click or navigation checks that
 record before proceeding.
 
+Page Image Saver 1.0.31 corrects false listing-denial reports from ordinary
+Prima Donna background script and plain-text XHR responses. HTTP 403/429,
+explicit challenge evidence and previously recorded denials still stop the
+run. Offline fixtures cover these responses. Live listing completion remains
+unverified because the December 23 product-page pilot paused on HTTP 403.
+
 Discovery requires consecutive successfully inspected pages beginning at page
 one, prior URL containment, valid page-local grid/control evidence and an
 explicit terminal marker. Prima Donna reconciles complete query-ID batches
