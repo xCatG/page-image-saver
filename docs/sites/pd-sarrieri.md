@@ -47,6 +47,15 @@ evidence's `microdata.unbound_rendered_images`; they are excluded from capture.
 Contentful presentation parameters are removed for cross-checking rendered
 images. Brightcove posters and recommendations are excluded from the image gallery.
 
+When a Prima Donna run reports a gallery mismatch, save the run JSON before
+reloading the extension. Starting with 1.0.33, the failed product's `reason`
+includes `hero_present` (1 if the Open Graph image appears anywhere in the
+rendered gallery, 0 if absent), `matches` (distinct rendered images also in
+ProductGroup), `required` (the smaller of two and the number of distinct group
+images), and `rendered` (distinct gallery images checked). The `img` suffix
+denotes an image count. Both checks can fail on the same page. Earlier reports
+combine the two failures and cannot distinguish them retrospectively.
+
 ## I.D. Sarrieri
 
 1. Open Royal Jewel Balconette Bra in Cream Gold, Villa d'Este Balconette Bra

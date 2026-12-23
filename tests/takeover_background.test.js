@@ -736,6 +736,90 @@ test('structured PDP validation reaches runner through actual content inspection
 });
 
 const listingConfig = require('../site_config/www.primadonna.com.json');
+
+test('Prima Donna gallery rejection reports counts through the exported run reason', async t => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'content_script.js'), 'utf8');
+  const helpers = require('../extension_helpers');
+  const {createTakeoverRunner, exportTakeoverReport} = require('../takeover_runner');
+  const url = 'https://www.primadonna.com/en-us/p/fixture-black-0161811ZWA';
+  const image = name => `https://images.ctfassets.net/fixture/${name}.jpg?fixture=private-value`;
+  const hero = image('hero');
+  const images = [image('front'), image('back')];
+  const manyImages = Array.from({length: 403}, (_, i) => image(`group-${i}`));
+  const cases = [
+    {name: 'hero missing', rendered: images, counts: 'hero_present=0, matches=2img, required=2img, rendered=2img'},
+    {name: 'insufficient distinct matches', rendered: [hero, images[0], images[0] + '&w=480'],
+      counts: 'hero_present=1, matches=1img, required=2img, rendered=2img'},
+    {name: 'both conditions fail', rendered: [images[0]],
+      counts: 'hero_present=0, matches=1img, required=2img, rendered=1img'},
+    {name: 'empty rendered gallery', rendered: [],
+      counts: 'hero_present=0, matches=0img, required=2img, rendered=0img'},
+    {name: 'counts resembling HTTP denial statuses', groupImages: manyImages,
+      rendered: [...manyImages, ...Array.from({length: 26}, (_, i) => image(`extra-${i}`))],
+      counts: 'hero_present=0, matches=403img, required=2img, rendered=429img'},
+    {name: 'one distinct group image requires one match', groupImages: [images[0]], rendered: [hero, images[0]]},
+    {name: 'reordered hero and sufficient matches', rendered: [...images, hero]}
+  ];
+  for (const {name, rendered, groupImages = images, counts} of cases) await t.test(name, async () => {
+    const group = {'@type': 'ProductGroup', productGroupID: '0161811', name: 'Fixture black', image: groupImages,
+      hasVariant: [{productID: '0161811ZWA', url: 'https://www.primadonna.com/fixture-black-0161811ZWA',
+        inProductGroupWithID: '0161811', color: 'black', image: groupImages,
+        offers: {price: 50, priceCurrency: 'USD'}}]};
+    const gallery = {querySelectorAll: selector => selector === 'img[srcset]:not([alt="Video | Primadonna"])'
+      ? rendered.map(src => ({getAttribute: () => `${src} 480w`})) : [], querySelector: () => null};
+    const nodes = {'link[rel=canonical]': {href: url}, 'link[rel="canonical"]': {href: url},
+      'meta[property="og:locale"]': {content: 'en-us'}, 'meta[property="og:url"]': {content: url},
+      'meta[property="og:image"]': {content: hero}, '[data-qa="style-color"]': {textContent: 'black'},
+      '[data-sentry-element="ProductImagesContainer"]': gallery};
+    const document = {title: 'Fixture black', body: {innerText: ''}, documentElement: {lang: 'en'}, readyState: 'complete',
+      querySelector: selector => nodes[selector] || null,
+      querySelectorAll: selector => selector === '[data-qa="colors-item"][aria-pressed="true"]'
+        ? [{closest: () => ({href: url, getAttribute: () => 'black'})}]
+        : selector === 'script[type="application/ld+json"]' ? [{textContent: JSON.stringify(group)}] : []};
+    if (!counts) {
+      const result = helpers.siteHooks['primadonna-december'].productVideos(document, url, listingConfig, () => [group]);
+      assert.deepEqual(result.images, rendered[0] === hero ? [hero, ...groupImages] : groupImages);
+      assert.deepEqual(result.microdata.unbound_rendered_images, rendered[0] === hero ? [] : [hero]);
+      return;
+    }
+    let listener, clock = 0;
+    const page = {URL, Date: {now: () => clock}, setTimeout: (fn, ms) => {clock += ms; queueMicrotask(fn);},
+      window: {location: new URL(url)}, document, captureJsonLd: () => [group],
+      loadCaptureSiteConfig: async () => listingConfig, takeoverUnavailableChoice: () => null,
+      PageImageSaverHelpers: helpers, chrome: {runtime: {onMessage: {addListener: fn => {listener = fn;}}}}};
+    page.globalThis = page;
+    vm.createContext(page);
+    vm.runInContext(source.slice(source.indexOf('function capturePageProductEvidence('), source.indexOf('function captureProductSeen(')), page);
+    vm.runInContext(source.slice(source.indexOf('function takeoverChallengePresent('),
+      source.indexOf('async function advanceCumulativeListing(')), page);
+    const start = source.indexOf('function takeoverEvidenceDiagnostic(');
+    vm.runInContext(source.slice(start, source.indexOf("  } else if (message.action === 'takeoverDocumentCheck')", start)) + '  }\n});', page);
+    const b = bridge();
+    b.tab.status = 'complete'; b.tab.url = url;
+    b.stored.catalogTakeoverRun.domain = listingConfig.domain;
+    b.sandbox.CONFIG = {receiver: {enabled: false}};
+    b.chrome.tabs.sendMessage = (_id, message, callback) => listener(message, {}, callback);
+    const reason = `Prima Donna: rendered gallery does not match ProductGroup and canonical hero (${counts})`;
+    await assert.rejects(b.io.load(url, {expect: 'product'}), {code: 'PRODUCT_EVIDENCE_INVALID', message: reason});
+    assert.equal(clock, 8000);
+    let run;
+    const runner = createTakeoverRunner({...b.io, now: () => 100000,
+      save: async value => {run = structuredClone(value); b.stored.catalogTakeoverRun = run;},
+      read: async () => structuredClone(run), alarm: async () => {}, verify: async () => ({status: 'missing'}),
+      capture: async () => assert.fail('invalid gallery must not capture')});
+    await runner.importDiscovery(listingConfig, [{sha256: 'a'.repeat(64), report: {
+      format: 'page-image-saver-discovery/v1', schema_version: 1, mode: 'discovery', site: listingConfig.domain,
+      listings: [{url: 'https://www.primadonna.com/en-us/lingerie', final_url: 'https://www.primadonna.com/en-us/lingerie', products: [{url}]}]}}]);
+    await runner.start();
+    await runner.tick();
+    const report = exportTakeoverReport(run);
+    assert.equal(report.products[0].status, 'failed');
+    assert.equal(report.products[0].reason, reason);
+    assert.deepEqual(report.products[0].diagnostic.jsonld, ['ProductGroup']);
+    assert.equal(run.status, 'running');
+    assert.equal(run.loadFailures[url], undefined);
+  });
+});
 const listingUrl = 'https://www.primadonna.com/en-us/lingerie';
 const listingNext = listingUrl + '?prod_pd-us_en-us%5Bpage%5D=2';
 const listingApi = 'https://20myln4bdk-dsn.algolia.net/1/indexes/*/queries';
