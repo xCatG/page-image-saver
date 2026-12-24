@@ -1948,20 +1948,33 @@
     const matches = distinctRendered.filter(url => imageKeys.has(url));
     const heroPresent = distinctRendered.includes(heroKey);
     const requiredMatches = Math.min(2, imageKeys.size);
-    if (!heroPresent || matches.length < requiredMatches)
+    // Some colour pages show only coordinated-set photos. Require the first
+    // visible photo and the absent hero to belong to the selected variant.
+    const otherColors = new Set(group.hasVariant.filter(item => item.productID !== id).flatMap(variantMediaKeys));
+    const selectedSetGallery = !heroPresent && selectedKeys.has(heroKey) &&
+      selectedKeys.has(distinctRendered[0]) && !otherColors.has(distinctRendered[0]) &&
+      matches.length >= 3 && matches.length === distinctRendered.length &&
+      [...gallery.querySelectorAll('img:not([alt="Video | Primadonna"]), picture source[srcset]')].every(node => {
+        const candidates = (node.getAttribute('srcset') || '').split(',').map(s => s.trim().split(/\s+/)[0]);
+        const urls = [node.currentSrc, node.getAttribute('src'), ...candidates].filter(Boolean);
+        return urls.length > 0 && urls.every(url => distinctRendered.includes(mediaKey(url)));
+      });
+    if ((!heroPresent && !selectedSetGallery) || matches.length < requiredMatches)
       // Attach units to counts so 403/429 image counts cannot look like HTTP denial codes.
       fail(`rendered gallery does not match ProductGroup and canonical hero (hero_present=${Number(heroPresent)}, ` +
         `matches=${matches.length}img, required=${requiredMatches}img, rendered=${distinctRendered.length}img)`);
-    const otherColors = new Set(group.hasVariant.filter(item => item.productID !== id).flatMap(variantMediaKeys));
     const styleColor = new RegExp(`(^|[^0-9])${id.slice(0, 7)}-([a-z_]+)`, 'i');
     const colorTag = raw => new URL(raw).pathname.split('/').pop().match(styleColor)?.[2].toLowerCase();
     const heroTag = colorTag(hero);
     const heroBound = imageKeys.has(heroKey) || distinctRendered[0] === heroKey ||
       (heroTag && images.some(image => colorTag(image) === heroTag));
-    const boundImages = [...new Set(heroBound ? [hero, ...images] : images)];
-    const boundKeys = new Set(boundImages.map(mediaKey));
+    const boundKeys = new Set(imageKeys);
+    if (heroBound) boundKeys.add(heroKey);
     if ([...boundKeys, ...distinctRendered].some(key => otherColors.has(key) && !selectedKeys.has(key)))
       fail('gallery contains another variant image without selected-variant sharing evidence');
+    const boundImages = selectedSetGallery
+      ? [...new Set(images.filter(url => distinctRendered.includes(mediaKey(url))))]
+      : [...new Set(heroBound ? [hero, ...images] : images)];
     const unbound = distinctRendered.filter(url => !boundKeys.has(url));
     const videos = [];
     const videoGaps = [];
