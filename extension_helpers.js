@@ -1955,6 +1955,11 @@
       selectedKeys.has(distinctRendered[0]) && !otherColors.has(distinctRendered[0]) &&
       matches.length >= 3 && matches.length === distinctRendered.length &&
       [...gallery.querySelectorAll('img:not([alt="Video | Primadonna"]), picture source[srcset]')].every(node => {
+        // A Brightcove poster's <source> siblings are not product photos.
+        if (node.tagName === 'SOURCE' && node.parentElement.tagName === 'PICTURE') {
+          const siblings = node.parentElement.querySelectorAll(':scope > img');
+          if (siblings.length === 1 && siblings[0].alt === 'Video | Primadonna') return true;
+        }
         const candidates = (node.getAttribute('srcset') || '').split(',').map(s => s.trim().split(/\s+/)[0]);
         const urls = [node.currentSrc, node.getAttribute('src'), ...candidates].filter(Boolean);
         return urls.length > 0 && urls.every(url => distinctRendered.includes(mediaKey(url)));

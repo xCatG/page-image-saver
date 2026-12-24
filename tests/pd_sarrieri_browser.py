@@ -230,8 +230,20 @@ class SavedPages(unittest.TestCase):
         result = page.evaluate("config => inspectTakeoverPage(config, 'capture', 'product')", config)
         self.assertEqual(result["product"]["product_id"], row["id"])
         self.assertEqual(page.evaluate("config => captureGallery(config, 'site')", config), photos[3:])
+        evidence = page.evaluate("""config => {
+            const gallery = document.querySelector('[data-sentry-element="ProductImagesContainer"]');
+            const poster = 'https://cf-images.eu-west-1.prod.boltdns.net/v1/jit/fixture/image.jpg';
+            gallery.insertAdjacentHTML('beforeend', `<picture>
+                <source media="(min-width: 0px)" srcset="${poster}?w=182 182w, ${poster}?w=364 364w">
+                <img alt="Video | Primadonna" src="${poster}" srcset="${poster}?w=182 182w">
+            </picture>`);
+            return PageImageSaverHelpers.siteHooks[config.product.renditionResolver]
+                .productVideos(document, location.href, config, captureJsonLd);
+        }""", config)
+        self.assertEqual(evidence["images"], photos[3:])
+        self.assertEqual(evidence["videoGaps"][0]["provider"], "brightcove")
         for case in ("unselected hero", "no selected lead", "duplicate", "foreign", "other color",
-                     "shared lead", "mixed srcset", "unbound src"):
+                     "shared lead", "mixed srcset", "unbound src", "foreign picture", "mixed picture"):
             with self.subTest(case=case), self.assertRaisesRegex(Exception, "Prima Donna:"):
                 page.evaluate("""({config, scenario}) => {
                     const doc = document.cloneNode(true);
@@ -249,6 +261,13 @@ class SavedPages(unittest.TestCase):
                             image: [group.image[scenario === 'other color' ? 4 : 3]]});
                     if (scenario === 'mixed srcset') first.srcset += ', ' + foreign + ' 1440w';
                     if (scenario === 'unbound src') gallery.appendChild(doc.createElement('img')).src = foreign;
+                    if (scenario === 'foreign picture' || scenario === 'mixed picture') {
+                        const picture = gallery.querySelector('picture');
+                        picture.querySelector('source').srcset = foreign;
+                        if (scenario === 'foreign picture') picture.querySelector('img').remove();
+                        picture.append(first);
+                        gallery.prepend(picture);
+                    }
                     return PageImageSaverHelpers.siteHooks[config.product.renditionResolver]
                         .productVideos(doc, location.href, config, () => [group]);
                 }""", {"config": config, "scenario": case})
