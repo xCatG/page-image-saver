@@ -41,14 +41,24 @@ colour and USD price, and untransformed images. The selected swatch, style
 colour, canonical metadata and rendered primary ProductImagesContainer must
 agree. A group image or canonical hero explicitly attributed to a different
 colour variant is rejected unless the selected variant independently lists
-the same image. Original group images plus the current canonical Open Graph hero are
-captured. Additional unbound rendered image URLs are recorded in the product
+the same image. When the gallery shows the Open Graph hero, the extension
+captures original group images plus the bound hero. Additional unbound
+rendered image URLs are recorded in the product
 evidence's `microdata.unbound_rendered_images`; they are excluded from capture.
 For comparison only, the extension ignores Contentful presentation parameters
 and, since 1.0.34, `fit`, `fm`, `q` and all `w` values on
 `media.lingeriestyling.com/eservices/` images. The host, full path and remaining
 parameters must match. Downloads keep the original URLs. Brightcove posters
 and recommendations are excluded from the image gallery.
+
+Starting with 1.0.35, a gallery showing only coordinated-set photos can omit
+the Open Graph hero. The selected variant must list both the hero and the
+first rendered photo, which must be unique to that variant. At least three
+distinct gallery photos must appear, all in the group. Alternate image
+sources must resolve to the same rendered photos. Only those photos are
+captured, using original group URLs in group order. For Deauville 0161817FDP
+the reported gallery showed group photos 4, 6 and 5. With unchanged evidence,
+expect photos 4, 5 and 6 and no download of the missing hero.
 
 When a Prima Donna run reports a gallery mismatch, save the run JSON before
 reloading the extension. Starting with 1.0.33, the failed product's `reason`

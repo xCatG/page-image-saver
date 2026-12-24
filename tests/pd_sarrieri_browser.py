@@ -206,6 +206,72 @@ class SavedPages(unittest.TestCase):
         self.assertEqual(result["product"]["product_id"], row["id"])
         self.assertEqual(page.evaluate("config => captureGallery(config, 'site')", config), original)
 
+    def test_prima_donna_selected_set_gallery_without_hero(self):
+        # Reproduce the owner's 0161817FDP evidence on the saved Deauville DOM.
+        row = next(r for r in ROWS if r.get("id") == "0161811ZWA")
+        page, config = self.open(row)
+        photos = page.evaluate("""() => {
+            const script = document.querySelector('script[type="application/ld+json"]');
+            const group = JSON.parse(script.textContent);
+            group.image = group.image.slice(0, 6);
+            const selected = group.hasVariant.find(v => v.productID === '0161811ZWA');
+            selected.image = [group.image[0], group.image[3]];
+            group.hasVariant = [selected];
+            script.textContent = JSON.stringify(group);
+            document.querySelector('meta[property="og:image"]').content = group.image[0];
+            const gallery = document.querySelector('[data-sentry-element="ProductImagesContainer"]');
+            gallery.replaceChildren(...[3, 5, 4].map(i => {
+                const img = document.createElement('img');
+                img.srcset = group.image[i] + '?w=480 480w, ' + group.image[i] + '?w=960 960w';
+                return img;
+            }));
+            return group.image;
+        }""")
+        result = page.evaluate("config => inspectTakeoverPage(config, 'capture', 'product')", config)
+        self.assertEqual(result["product"]["product_id"], row["id"])
+        self.assertEqual(page.evaluate("config => captureGallery(config, 'site')", config), photos[3:])
+        evidence = page.evaluate("""config => {
+            const gallery = document.querySelector('[data-sentry-element="ProductImagesContainer"]');
+            const poster = 'https://cf-images.eu-west-1.prod.boltdns.net/v1/jit/fixture/image.jpg';
+            gallery.insertAdjacentHTML('beforeend', `<picture>
+                <source media="(min-width: 0px)" srcset="${poster}?w=182 182w, ${poster}?w=364 364w">
+                <img alt="Video | Primadonna" src="${poster}" srcset="${poster}?w=182 182w">
+            </picture>`);
+            return PageImageSaverHelpers.siteHooks[config.product.renditionResolver]
+                .productVideos(document, location.href, config, captureJsonLd);
+        }""", config)
+        self.assertEqual(evidence["images"], photos[3:])
+        self.assertEqual(evidence["videoGaps"][0]["provider"], "brightcove")
+        for case in ("unselected hero", "no selected lead", "duplicate", "foreign", "other color",
+                     "shared lead", "mixed srcset", "unbound src", "foreign picture", "mixed picture"):
+            with self.subTest(case=case), self.assertRaisesRegex(Exception, "Prima Donna:"):
+                page.evaluate("""({config, scenario}) => {
+                    const doc = document.cloneNode(true);
+                    const group = captureJsonLd()[0];
+                    const selected = group.hasVariant[0];
+                    const gallery = doc.querySelector('[data-sentry-element="ProductImagesContainer"]');
+                    const [first, second, last] = gallery.querySelectorAll('img');
+                    const foreign = 'https://images.ctfassets.net/fixture/foreign.jpg';
+                    if (scenario === 'unselected hero') selected.image = [group.image[3]];
+                    if (scenario === 'no selected lead') selected.image = [group.image[0], group.image[1]];
+                    if (scenario === 'duplicate') last.srcset = second.srcset;
+                    if (scenario === 'foreign') last.srcset = foreign;
+                    if (scenario === 'other color' || scenario === 'shared lead')
+                        group.hasVariant.push({productID: '0161811BLU',
+                            image: [group.image[scenario === 'other color' ? 4 : 3]]});
+                    if (scenario === 'mixed srcset') first.srcset += ', ' + foreign + ' 1440w';
+                    if (scenario === 'unbound src') gallery.appendChild(doc.createElement('img')).src = foreign;
+                    if (scenario === 'foreign picture' || scenario === 'mixed picture') {
+                        const picture = gallery.querySelector('picture');
+                        picture.querySelector('source').srcset = foreign;
+                        if (scenario === 'foreign picture') picture.querySelector('img').remove();
+                        picture.append(first);
+                        gallery.prepend(picture);
+                    }
+                    return PageImageSaverHelpers.siteHooks[config.product.renditionResolver]
+                        .productVideos(doc, location.href, config, () => [group]);
+                }""", {"config": config, "scenario": case})
+
     def test_prima_donna_missing_rendered_hero_is_rejected(self):
         row = next(r for r in ROWS if r.get("id") == "0161811ZWA")
         page, config = self.open(row)
