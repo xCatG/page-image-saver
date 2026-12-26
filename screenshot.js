@@ -119,16 +119,25 @@
         const ctx = canvas.getContext('2d');
         if (!ctx) throw new Error('Screenshot 2D canvas context is unavailable');
 
+        let bitmapWidth;
+        let bitmapHeight;
         const readViewport = async y => {
           window.scrollTo(0, y);
           // Wait for repaint and respect Chrome's two captures per second.
           await new Promise(r => setTimeout(r, 500));
           while (scanPromise) await scanPromise;
+          const scrollX = window.scrollX;
+          const scrollY = window.scrollY;
           const image = await loadImage(await this.captureVisiblePart(captureUrl));
           if (window.innerWidth !== viewW || window.innerHeight !== viewH ||
-              (window.devicePixelRatio || 1) !== reportedDpr) {
+              (window.devicePixelRatio || 1) !== reportedDpr ||
+              window.scrollX !== scrollX || window.scrollY !== scrollY || scrollX !== 0 ||
+              (bitmapWidth !== undefined &&
+                (image.naturalWidth !== bitmapWidth || image.naturalHeight !== bitmapHeight))) {
             throw new Error('Screenshot viewport changed during capture.');
           }
+          bitmapWidth = image.naturalWidth;
+          bitmapHeight = image.naturalHeight;
           return image;
         };
 
@@ -137,9 +146,12 @@
         // captured bitmap. Only adopt a different scale if both axes agree.
         const dpr = Math.abs(img.naturalWidth - viewW * reportedDpr) > 1
           ? img.naturalWidth / viewW : reportedDpr;
-        const {width, height, partHeight} = dpr === reportedDpr
+        const layout = dpr === reportedDpr
           ? initial : getScreenshotLayout(totalW, totalH, dpr);
-        if (img.naturalWidth < width || Math.abs(img.naturalHeight - viewH * dpr) > 1 ||
+        // Fractional zoom can round CSS width one pixel beyond the bitmap.
+        const width = Math.min(layout.width, img.naturalWidth);
+        const {height, partHeight} = layout;
+        if (img.naturalWidth < layout.width - 1 || Math.abs(img.naturalHeight - viewH * dpr) > 1 ||
             Math.round(window.scrollY * dpr) !== 0) {
           throw new Error('Screenshot viewport does not match the top of the page.');
         }

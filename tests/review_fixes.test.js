@@ -219,6 +219,7 @@ test('captureVisiblePart retries quota errors returned by the background script'
 
 function loadFullPageScreenshot({ width = 100, height = 300, viewportWidth = 100,
   dpr = 1, context = { drawImage() {} }, onStyleCheck = () => {},
+  bitmapSize = window => [Math.round(window.innerWidth * dpr), Math.round(window.innerHeight * dpr)],
   encode = () => 'data:image/jpeg;base64,ok', scheduleTimeout = callback => callback() } = {}) {
   const source = fs.readFileSync(path.join(__dirname, '..', 'screenshot.js'), 'utf8');
   const container = { style: { display: 'block' } };
@@ -248,8 +249,9 @@ function loadFullPageScreenshot({ width = 100, height = 300, viewportWidth = 100
       disconnect() { this.disconnected = true; }
     },
     Image: class {
-      naturalWidth = Math.round(window.innerWidth * dpr);
-      naturalHeight = Math.round(window.innerHeight * dpr);
+      constructor() {
+        [this.naturalWidth, this.naturalHeight] = bitmapSize(window);
+      }
       set src(value) { this.onload(); }
     },
     getComputedStyle: el => { onStyleCheck(); return { position: el.position || 'static' }; },
@@ -462,5 +464,37 @@ test('full-page capture reports unavailable 2D context and restores page state',
   assert.equal(captures, 0);
   assert.equal(page.getObserver().disconnected, true);
   assert.equal(page.container.style.display, '');
+  assert.equal(page.window.scrollY, 25);
+});
+
+
+test('fractional zoom clamps a one-pixel width rounding mismatch without changing vertical scale', async () => {
+  const page = loadFullPageScreenshot({
+    width: 1094, viewportWidth: 1094, height: 300, dpr: 1.25,
+    bitmapSize: () => [1367, 125],
+    encode() { return `data:image/jpeg;base64,${this.width}x${this.height}`; }
+  });
+  page.screenshot.captureVisiblePart = async () => 'data:image/png;base64,ok';
+  assert.equal(await page.screenshot.captureFullPage(), 'data:image/jpeg;base64,1367x375');
+});
+
+test('capture rejects changed bitmap dimensions after the first viewport', async () => {
+  for (const nextSize of [[101, 100], [100, 101]]) {
+    let decoded = 0;
+    const page = loadFullPageScreenshot({ bitmapSize: () => ++decoded === 1 ? [100, 100] : nextSize });
+    page.screenshot.captureVisiblePart = async () => 'data:image/png;base64,ok';
+    await assert.rejects(page.screenshot.captureFullPage(), /viewport changed/);
+    assert.equal(page.window.scrollY, 25);
+  }
+});
+
+test('capture rejects scroll changes during a viewport capture', async () => {
+  const page = loadFullPageScreenshot();
+  let captures = 0;
+  page.screenshot.captureVisiblePart = async () => {
+    if (++captures === 2) page.window.scrollY--;
+    return 'data:image/png;base64,ok';
+  };
+  await assert.rejects(page.screenshot.captureFullPage(), /viewport changed/);
   assert.equal(page.window.scrollY, 25);
 });
