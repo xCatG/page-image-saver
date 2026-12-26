@@ -29,20 +29,21 @@
     return viewportHeight > 0 ? viewportHeight : 500;
   }
 
-  function getSafeCanvasSize(totalWidth, totalHeight, dpr, maxCanvasEdge = 16384, maxCanvasPixels = 67108864) {
+  function getScreenshotLayout(totalWidth, totalHeight, dpr, maxCanvasEdge = 16384, maxCanvasPixels = 67108864) {
     const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
     const width = Math.round(totalWidth * safeDpr);
     if (!Number.isFinite(width) || width < 1 || width > maxCanvasEdge) {
       throw new Error(`Full-page screenshot canvas width exceeds the supported ${maxCanvasEdge}-pixel limit. Use visible-area capture instead.`);
     }
     const height = Math.round(totalHeight * safeDpr);
-    if (!Number.isFinite(height) || height < 1 || height > maxCanvasEdge) {
-      throw new Error(`Full-page screenshot canvas height exceeds the supported ${maxCanvasEdge}-pixel limit. Use visible-area capture instead.`);
+    if (!Number.isSafeInteger(height) || height < 1) {
+      throw new Error('Full-page screenshot canvas height is invalid. Use visible-area capture instead.');
     }
-    if (width * height > maxCanvasPixels) {
+    const partHeight = Math.min(height, maxCanvasEdge, Math.floor(maxCanvasPixels / width));
+    if (partHeight < 1) {
       throw new Error('Full-page screenshot canvas pixel area exceeds the supported limit. Use visible-area capture instead.');
     }
-    return { width, height };
+    return { width, height, partHeight };
   }
 
   function* getElementsForFixedCheck(node, seen = new WeakSet()) {
@@ -2409,7 +2410,7 @@
     isFindImagesPageShortcut,
     filenameFromUrl,
     getScrollStep,
-    getSafeCanvasSize,
+    getScreenshotLayout,
     getElementsForFixedCheck,
     buildCaptureVisibleTabResponse,
     buildGoldCaptureSettings

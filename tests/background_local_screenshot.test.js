@@ -221,11 +221,29 @@ test('screenshot strips verify the active sender tab and discard a strip capture
   duringCapture = () => updates.forEach(listener => listener(1, {status: 'loading'}));
   await assert.rejects(capture, /active tab or page changed/);
   assert.equal(captures, 3);
+
+  // After pushState, Chromium can still report the original sender.url.
+  const post = url + '/post';
+  active.url = sender.tab.url = post;
+  duringCapture = () => {};
+  const capturePost = () => sandbox.captureSenderVisibleTab(sender, post);
+  assert.equal((await capturePost()).dataUrl, 'data:image/png;base64,YQ==');
+  await assert.rejects(capture, /active tab or page changed/); // Legacy message.
+  sender.tab.url = url;
+  await assert.rejects(capturePost, /active tab or page changed/);
+  active.url = url; // A later strip after navigating back.
+  await assert.rejects(capturePost, /active tab or page changed/);
+  assert.equal(captures, 4);
+
+  active.url = sender.tab.url = post;
+  duringCapture = () => { active.url = url; };
+  await assert.rejects(capturePost, /active tab or page changed/);
+  assert.equal(captures, 5);
   assert.deepEqual(activations, []);
   assert.deepEqual(updates, []);
 });
 
-test('screenshot UI requires a definitive success and displays runtime message errors', () => {
+test('screenshot UI requires a definitive success and displays runtime message errors', async () => {
   const notices = [];
   let reply;
   const runtime = {lastError: null, sendMessage(_message, callback) { callback(reply); }};
@@ -237,16 +255,17 @@ test('screenshot UI requires a definitive success and displays runtime message e
   screenshot.showSavingNotification = () => {};
   screenshot.showCompletionNotification = (...args) => notices.push(args);
 
+  screenshot.captureVisiblePart = async () => 'data:image/png;base64,YQ==';
   reply = {success: true, provisional: true};
-  screenshot.processScreenshot('data:image/png;base64,YQ==');
+  await screenshot.initiateScreenshot(false);
   assert.equal(notices[0][0], false);
   assert.match(notices[0][2], /completion was not confirmed/);
   reply = {success: true, url: 'File saved'};
-  screenshot.processScreenshot('data:image/png;base64,YQ==');
+  await screenshot.initiateScreenshot(false);
   assert.deepEqual(notices[1], [true, 'File saved']);
   reply = undefined;
   runtime.lastError = {message: 'The message port closed'};
-  screenshot.processScreenshot('data:image/png;base64,YQ==');
+  await screenshot.initiateScreenshot(false);
   assert.deepEqual(notices[2], [false, null, 'The message port closed']);
 });
 
@@ -370,4 +389,26 @@ test('selected image reports incomplete evidence when its JSON sidecar and cloud
   assert.match(completionMessages[0].error, /JSON sidecar/i);
   assert.doesNotMatch(completionMessages[0].error, /retry to complete evidence/i);
   assert.equal(cloudAttempts, 2);
+});
+
+test('multipart screenshot stops at an unconfirmed save and reports completed parts', async () => {
+  const notices = [];
+  const requests = [];
+  const runtime = {sendMessage(message, callback) {
+    requests.push(message);
+    callback(requests.length === 1 ? {success: true} : {success: false, error: 'Disk full'});
+  }};
+  const sandbox = {window: {location: {href: 'https://x.com/home'}}, document: {title: 'Page'}, chrome: {runtime}};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'screenshot.js'), 'utf8'), sandbox);
+  const screenshot = sandbox.window.PageScreenshot;
+  screenshot.showSavingNotification = () => {};
+  screenshot.showCompletionNotification = (...args) => notices.push(args);
+  screenshot.captureFullPage = async save => {
+    for (let i = 1; i <= 3; i++) await save('data:image/jpeg;base64,YQ==', i, 3);
+  };
+  await screenshot.initiateScreenshot();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].action, 'processScreenshot');
+  assert.equal(requests[0].metadata.captureType, 'full_page');
+  assert.deepEqual(notices, [[false, null, 'Saved 1 of 3 parts. Disk full']]);
 });
