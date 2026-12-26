@@ -73,6 +73,21 @@ def offline_page():
 
 
 class ScreenshotBrowserTest(unittest.TestCase):
+    def test_fractional_zoom_keeps_the_captured_width(self):
+        with offline_page() as (page, worker):
+            # 1367 physical pixels at 125% round to 1094 CSS pixels.
+            page.set_viewport_size({"width": 1367, "height": 600})
+            worker.evaluate("""async () => {
+                const [tab] = await chrome.tabs.query({url: 'https://x.com/*'});
+                await chrome.tabs.setZoom(tab.id, 1.25);
+            }""")
+            page.wait_for_function("devicePixelRatio === 1.25 && innerWidth === 1094")
+            page.evaluate("document.body.style.cssText = 'margin:0; height:960px'")
+            result = capture(worker)
+            self.assertTrue(result.startswith("data:image/jpeg;base64,"), result[:120])
+            with Image.open(BytesIO(b64decode(result.split(",", 1)[1]))) as jpeg:
+                self.assertEqual(jpeg.size, (1367, 1200))
+
     def test_route_changes_before_and_during_capture(self):
         with offline_page() as (page, worker):
             page.evaluate("history.pushState({}, '', '/example/status/123')")
