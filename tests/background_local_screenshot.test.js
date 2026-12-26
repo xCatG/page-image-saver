@@ -221,6 +221,24 @@ test('screenshot strips verify the active sender tab and discard a strip capture
   duringCapture = () => updates.forEach(listener => listener(1, {status: 'loading'}));
   await assert.rejects(capture, /active tab or page changed/);
   assert.equal(captures, 3);
+
+  // After pushState, Chromium can still report the original sender.url.
+  const post = url + '/post';
+  active.url = sender.tab.url = post;
+  duringCapture = () => {};
+  const capturePost = () => sandbox.captureSenderVisibleTab(sender, post);
+  assert.equal((await capturePost()).dataUrl, 'data:image/png;base64,YQ==');
+  await assert.rejects(capture, /active tab or page changed/); // Legacy message.
+  sender.tab.url = url;
+  await assert.rejects(capturePost, /active tab or page changed/);
+  active.url = url; // A later strip after navigating back.
+  await assert.rejects(capturePost, /active tab or page changed/);
+  assert.equal(captures, 4);
+
+  active.url = sender.tab.url = post;
+  duringCapture = () => { active.url = url; };
+  await assert.rejects(capturePost, /active tab or page changed/);
+  assert.equal(captures, 5);
   assert.deepEqual(activations, []);
   assert.deepEqual(updates, []);
 });

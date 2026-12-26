@@ -172,7 +172,7 @@ test('captureVisiblePart retries quota errors returned by the background script'
   const sandbox = {
     console,
     setTimeout: (fn) => fn(),
-    window: {},
+    window: { location: { href: 'https://x.com/home' } },
     document: {
       getElementById: () => null,
       createElement: () => ({ style: {}, getContext: () => ({}) }),
@@ -182,7 +182,9 @@ test('captureVisiblePart retries quota errors returned by the background script'
     chrome: {
       runtime: {
         lastError: null,
-        sendMessage: (_message, callback) => {
+        sendMessage: (message, callback) => {
+          assert.equal(message.captureUrl, 'https://x.com/home');
+          sandbox.window.location.href = 'https://x.com/other';
           attempts += 1;
           if (attempts === 1) {
             callback({ error: 'quota exceeded' });
@@ -216,6 +218,7 @@ function loadFullPageScreenshot({ width = 100, height = 300, viewportWidth = 100
   const container = { style: { display: 'block' } };
   let observer;
   const window = {
+    location: { href: 'https://x.com/home' },
     devicePixelRatio: dpr, innerWidth: viewportWidth, innerHeight: 100,
     scrollX: 0, scrollY: 25, scrollTo(x, y) { this.scrollX = x; this.scrollY = y; }
   };
@@ -248,6 +251,18 @@ function loadFullPageScreenshot({ width = 100, height = 300, viewportWidth = 100
   vm.runInNewContext(source, sandbox, { filename: 'screenshot.js' });
   return { screenshot: window.PageScreenshot, container, window, getObserver: () => observer };
 }
+
+test('full-page capture pins the initial route across strips', async () => {
+  const page = loadFullPageScreenshot();
+  const urls = [];
+  page.screenshot.captureVisiblePart = async captureUrl => {
+    urls.push(captureUrl);
+    page.window.location.href = 'https://x.com/other';
+    return 'data:image/png;base64,ok';
+  };
+  await page.screenshot.captureFullPage();
+  assert.deepEqual(urls, Array(3).fill('https://x.com/home'));
+});
 
 test('full-page capture hides late fixed grandchildren before the next strip and restores them', async () => {
   const page = loadFullPageScreenshot();

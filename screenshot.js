@@ -11,9 +11,9 @@
     originalScrollPos: 0,
     
     // Capture visible part of the page using Chrome API, with retry on quota error
-    captureVisiblePart: function() {
+    captureVisiblePart: function(captureUrl = window.location.href) {
       const attempt = (retriesLeft) => new Promise((resolve, reject) => {
-        chrome.runtime.sendMessage({ action: 'captureVisibleTab' }, response => {
+        chrome.runtime.sendMessage({ action: 'captureVisibleTab', captureUrl }, response => {
           const err = chrome.runtime.lastError;
           if (err || (response && response.error)) {
             const errMsg = err ? err.message : response.error;
@@ -36,6 +36,7 @@
 
     // Capture the full page using scroll-and-stitch
     captureFullPage: async function() {
+      const captureUrl = window.location.href;
       const container = document.getElementById('image-selector-container');
       if (container) container.style.display = 'none';
 
@@ -132,7 +133,7 @@
           await new Promise(r => setTimeout(r, 500));
           while (scanPromise) await scanPromise;
 
-          const dataUrl = await this.captureVisiblePart();
+          const dataUrl = await this.captureVisiblePart(captureUrl);
           const img = await loadImage(dataUrl);
           // Draw at actual scroll position (overlap on last strip is fine — same pixels)
           ctx.drawImage(img, 0, Math.round(scrollY * dpr));

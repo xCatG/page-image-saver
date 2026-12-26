@@ -1125,12 +1125,15 @@ function readPreloadedImageDimensions(url, crossOrigin, referrerPolicy) {
   });
 }
 
-async function captureSenderVisibleTab(sender) {
+async function captureSenderVisibleTab(sender, captureUrl) {
   const {id: tabId, windowId} = sender.tab || {};
   if (!Number.isInteger(tabId) || !Number.isInteger(windowId) || sender.frameId !== 0) {
     throw new Error('Screenshot capture requires a top-level page tab.');
   }
 
+  // After pushState, sender.url can still name the originally loaded route.
+  // Older content scripts omit captureUrl and retain the original URL check.
+  const expectedUrl = captureUrl === undefined ? sender.url : captureUrl;
   let changed = false;
   function onActivated(active) {
     if (active.windowId === windowId && active.tabId !== tabId) changed = true;
@@ -1141,7 +1144,9 @@ async function captureSenderVisibleTab(sender) {
   async function assertActive() {
     const [active] = await chromeCallback(callback =>
       chrome.tabs.query({active: true, windowId}, callback));
-    if (changed || active?.id !== tabId || active.pendingUrl || !takeoverSameUrl(active.url, sender.url)) {
+    if (changed || active?.id !== tabId || active.pendingUrl ||
+        (captureUrl !== undefined && !takeoverSameUrl(sender.tab.url, expectedUrl)) ||
+        !takeoverSameUrl(active.url, expectedUrl)) {
       throw new Error('Screenshot capture stopped because the active tab or page changed.');
     }
   }
@@ -1358,7 +1363,7 @@ function handleMediaMessage(message, sender, sendResponse) {
     
     return true; // Keep the message channel open for async response
   } else if (message.action === 'captureVisibleTab') {
-    captureSenderVisibleTab(sender).then(sendResponse, error => sendResponse({error: error.message}));
+    captureSenderVisibleTab(sender, message.captureUrl).then(sendResponse, error => sendResponse({error: error.message}));
     return true; // Keep the message channel open for async response
   } else if (message.action === 'processScreenshot') {
     // Handle screenshot upload
