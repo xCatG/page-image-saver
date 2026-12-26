@@ -119,6 +119,8 @@ Gold selection remains manual. This preset does not install or invoke `lingerie_
 4. Click "Capture Screenshot"
 5. The screenshot will be processed and uploaded to your configured storage
 
+Full-page capture uses the page height measured when you start. Tall pages save as numbered JPEGs with a shared UTC timestamp, each up to 16,384 pixels high. Wider images may split sooner to keep each part within 67,108,864 pixels. Keep the tab active until capture finishes. If a save fails, previously saved parts remain available.
+
 ## AWS IAM Permissions
 
 If you're using AWS S3, your IAM user or role needs these permissions:

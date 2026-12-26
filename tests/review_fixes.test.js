@@ -51,19 +51,25 @@ test('getElementsForFixedCheck reaches nested descendants once across overlappin
   assert.deepEqual([...helpers.getElementsForFixedCheck(child, seen)], []);
 });
 
-test('getSafeCanvasSize accepts a complete page within both edge and area limits', () => {
-  assert.deepEqual(helpers.getSafeCanvasSize(1000, 3000, 2), {
-    width: 2000, height: 6000
+test('getScreenshotLayout accepts a complete page within both edge and area limits', () => {
+  assert.deepEqual(helpers.getScreenshotLayout(1000, 3000, 2), {
+    width: 2000, height: 6000, partHeight: 6000
   });
-  assert.deepEqual(helpers.getSafeCanvasSize(8192, 8192, 1), {
-    width: 8192, height: 8192
+  assert.deepEqual(helpers.getScreenshotLayout(8192, 8192, 1), {
+    width: 8192, height: 8192, partHeight: 8192
   });
 });
 
-test('getSafeCanvasSize rejects pages requiring truncation with a visible-area alternative', () => {
-  assert.throws(() => helpers.getSafeCanvasSize(20000, 100, 2), /canvas width.*visible-area/i);
-  assert.throws(() => helpers.getSafeCanvasSize(1000, 100000, 2), /canvas height.*visible-area/i);
-  assert.throws(() => helpers.getSafeCanvasSize(9000, 9000, 1), /pixel area.*visible-area/i);
+test('getScreenshotLayout rejects unsupported widths and invalid heights', () => {
+  assert.throws(() => helpers.getScreenshotLayout(20000, 100, 2), /canvas width.*visible-area/i);
+  assert.throws(() => helpers.getScreenshotLayout(1000, Infinity, 2), /canvas height.*visible-area/i);
+});
+
+test('getScreenshotLayout limits part height by edge and area at full resolution', () => {
+  assert.deepEqual(helpers.getScreenshotLayout(1000, 32000, 2),
+    {width: 2000, height: 64000, partHeight: 16384});
+  assert.deepEqual(helpers.getScreenshotLayout(9000, 9000, 1),
+    {width: 9000, height: 9000, partHeight: 7456});
 });
 
 test('buildCaptureVisibleTabResponse propagates background capture errors', () => {
@@ -213,7 +219,7 @@ test('captureVisiblePart retries quota errors returned by the background script'
 
 function loadFullPageScreenshot({ width = 100, height = 300, viewportWidth = 100,
   dpr = 1, context = { drawImage() {} }, onStyleCheck = () => {},
-  scheduleTimeout = callback => callback() } = {}) {
+  encode = () => 'data:image/jpeg;base64,ok', scheduleTimeout = callback => callback() } = {}) {
   const source = fs.readFileSync(path.join(__dirname, '..', 'screenshot.js'), 'utf8');
   const container = { style: { display: 'block' } };
   let observer;
@@ -231,7 +237,7 @@ function loadFullPageScreenshot({ width = 100, height = 300, viewportWidth = 100
       querySelectorAll: () => [],
       createElement: () => ({
         getContext: () => context,
-        toDataURL: () => 'data:image/jpeg;base64,ok'
+        toDataURL: encode
       }),
       documentElement: { scrollWidth: width, scrollHeight: height },
       body: {}
@@ -242,6 +248,8 @@ function loadFullPageScreenshot({ width = 100, height = 300, viewportWidth = 100
       disconnect() { this.disconnected = true; }
     },
     Image: class {
+      naturalWidth = Math.round(window.innerWidth * dpr);
+      naturalHeight = Math.round(window.innerHeight * dpr);
       set src(value) { this.onload(); }
     },
     getComputedStyle: el => { onStyleCheck(); return { position: el.position || 'static' }; },
@@ -363,17 +371,85 @@ test('full-page capture rejects horizontal overflow before saving a blank right 
   assert.equal(page.window.scrollY, 25);
 });
 
-test('full-page capture rejects a wide long page before capturing a partial image', async () => {
-  const page = loadFullPageScreenshot({ width: 3840, height: 10000, dpr: 2 });
+test('multipart capture splits viewport rows exactly and crops final overlap', async () => {
+  const strips = [];
+  const parts = [];
+  const page = loadFullPageScreenshot({
+    width: 1000, viewportWidth: 1015, height: 18000, dpr: 2,
+    context: { drawImage(_image, ...args) { strips.push(args); } },
+    encode() { return `data:image/jpeg;base64,${this.width}x${this.height}`; }
+  });
+  page.window.innerHeight = 7000;
+  page.screenshot.captureVisiblePart = async () => 'data:image/png;base64,ok';
+
+  const result = await page.screenshot.captureFullPage(async (...args) => {
+    await Promise.resolve();
+    parts.push(args);
+  });
+  assert.equal(result, undefined);
+  assert.deepEqual(parts, [
+    ['data:image/jpeg;base64,2000x16384', 1, 3],
+    ['data:image/jpeg;base64,2000x16384', 2, 3],
+    ['data:image/jpeg;base64,2000x3232', 3, 3]
+  ]);
+  assert.deepEqual(strips, [
+    [0, 0, 2000, 14000, 0, 0, 2000, 14000],
+    [0, 0, 2000, 2384, 0, 14000, 2000, 2384],
+    [0, 2384, 2000, 11616, 0, 0, 2000, 11616],
+    [0, 6000, 2000, 4768, 0, 11616, 2000, 4768],
+    [0, 10768, 2000, 3232, 0, 0, 2000, 3232]
+  ]);
+  assert.equal(page.window.scrollY, 25);
+});
+
+test('fractional zoom uses decoded viewport rows for the final scroll', async () => {
+  const strips = [];
+  const page = loadFullPageScreenshot({
+    height: 202, dpr: 1.25,
+    context: { drawImage(_image, ...args) { strips.push(args); } }
+  });
+  page.window.innerHeight = 101;
+  page.window.scrollTo = (_x, y) => { page.window.scrollY = Math.min(101, y); };
+  page.screenshot.captureVisiblePart = async () => 'data:image/png;base64,ok';
+  assert.equal(await page.screenshot.captureFullPage(), 'data:image/jpeg;base64,ok');
+  assert.deepEqual(strips, [
+    [0, 0, 125, 126, 0, 0, 125, 126],
+    [0, 0, 125, 126, 0, 126, 125, 126],
+    [0, 125, 125, 1, 0, 252, 125, 1]
+  ]);
+});
+
+test('multipart capture stops on a rejected part and restores page state', async () => {
+  const page = loadFullPageScreenshot({ height: 32768 });
+  page.window.innerHeight = 16384;
   let captures = 0;
   page.screenshot.captureVisiblePart = async () => { captures++; return 'data:image/png;base64,ok'; };
-
-  await assert.rejects(page.screenshot.captureFullPage(), /visible-area/i);
-
-  assert.equal(captures, 0);
+  await assert.rejects(page.screenshot.captureFullPage(async () => {
+    throw new Error('save failed');
+  }), /save failed/);
+  assert.equal(captures, 1);
   assert.equal(page.getObserver().disconnected, true);
   assert.equal(page.container.style.display, '');
   assert.equal(page.window.scrollY, 25);
+});
+
+test('dense screenshots retry JPEG compression at the same dimensions', async () => {
+  const attempts = [];
+  const page = loadFullPageScreenshot({ encode(type, quality) {
+    attempts.push([this.width, this.height, quality]);
+    return quality > 0.7 ? 'A'.repeat(49 * 1024 * 1024) : 'data:image/jpeg;base64,ok';
+  } });
+  page.screenshot.captureVisiblePart = async () => 'data:image/png;base64,ok';
+  assert.equal(await page.screenshot.captureFullPage(), 'data:image/jpeg;base64,ok');
+  assert.deepEqual(attempts, [[100, 300, 0.85], [100, 300, 0.7]]);
+});
+
+test('full-page capture rejects empty and oversized JPEGs', async () => {
+  for (const output of ['data:,', 'data:image/jpeg;base64,' + 'A'.repeat(48 * 1024 * 1024)]) {
+    const page = loadFullPageScreenshot({ encode: () => output });
+    page.screenshot.captureVisiblePart = async () => 'data:image/png;base64,ok';
+    await assert.rejects(page.screenshot.captureFullPage(), /JPEG/);
+  }
 });
 
 test('full-page capture reports unavailable 2D context and restores page state', async () => {
