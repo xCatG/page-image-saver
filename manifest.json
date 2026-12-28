@@ -34,6 +34,12 @@
   },
   "content_scripts": [
     {
+      "matches": ["https://x.com/*"],
+      "js": ["x_video.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
       "matches": ["https://www.lisecharmel.com/lc_us_en/*"],
       "js": ["lisecharmel_gallery.js"],
       "run_at": "document_start"

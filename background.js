@@ -784,6 +784,10 @@ chrome.webRequest.onCompleted.addListener((details) => {
           // No receiver in tab (content script not loaded); ignore
         }
       });
+    } else if (details.url.startsWith('https://video.twimg.com/') &&
+               /\.mp4(?:\?|$)/i.test(details.url) && [200, 206].includes(details.statusCode)) {
+      chrome.tabs.sendMessage(details.tabId, {action: 'dynamicXVideo', url: details.url},
+        () => void chrome.runtime.lastError);
     } else if (details.url.includes('.m3u8')) {
       // It's an HLS stream
       chrome.tabs.sendMessage(details.tabId, {
@@ -1183,7 +1187,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 function handleMediaMessage(message, sender, sendResponse) {
-  if (message.action === 'probePreloadedImage') {
+  if (message.action === 'collectXVideos') {
+    if (!sender.tab || !sender.documentId ||
+        !sender.url?.startsWith('https://x.com/')) return false;
+    chrome.scripting.executeScript({
+      target: {tabId: sender.tab.id, documentIds: [sender.documentId]},
+      world: 'MAIN', func: () => window.pageImageSaverXVideos?.() || []
+    }).then(([injection]) => sendResponse(injection?.result || []), () => sendResponse([]));
+    return true;
+  } else if (message.action === 'probePreloadedImage') {
     if (!sender.tab || !sender.documentId || typeof message.url !== 'string' ||
         !/^https?:\/\//i.test(message.url)) return false;
     let blockedStatus;
@@ -1723,7 +1735,9 @@ async function processImage(image, sourceInfo) {
 
     // Check if it's a valid image file (based on content type) or a video stream
     const isStream = image.type === 'stream' || image.url.includes('.m3u8') || imageBlob.type.includes('mpegurl');
-    if (!imageBlob.type.startsWith('image/') && !isStream) {
+    const isVideo = image.type === 'video';
+    if (isVideo ? !/^video\/mp4(?:;|$)/i.test(imageBlob.type) :
+        !imageBlob.type.startsWith('image/') && !isStream) {
       console.log(`Skipping non-image content type (${imageBlob.type}): ${image.url}`);
       return {
         success: false,
@@ -2064,6 +2078,7 @@ function getExtensionFromContentType(contentType) {
   }
   
   const typeMap = {
+    'video/mp4': '.mp4',
     'image/jpeg': '.jpg',
     'image/png': '.png',
     'image/gif': '.gif',

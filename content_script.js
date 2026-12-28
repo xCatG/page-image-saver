@@ -73,7 +73,8 @@ chrome.storage.sync.get('ignoredImageUrls', (result) => {
 
 // Filter images by size
 function filterImagesBySize(images, minWidth, minHeight) {
-  const filtered = images.filter(img => img.width >= minWidth && img.height >= minHeight);
+  const filtered = images.filter(img => img.type === 'video' || img.type === 'stream' ||
+    (img.width >= minWidth && img.height >= minHeight));
   console.log(`Size filter ${minWidth}x${minHeight}: ${filtered.length}/${images.length} passed`);
   return filtered;
 }
@@ -287,10 +288,33 @@ function probeOrdinaryImage(url, recordDimensions, retry = true) {
   imgEl.src = url;
 }
 
+function discoverXVideos() {
+  if (location.origin !== 'https://x.com') return;
+  chrome.runtime.sendMessage({action: 'collectXVideos'}, urls => {
+    if (chrome.runtime.lastError || !Array.isArray(urls)) return;
+    for (const url of urls) handleXVideo(url);
+  });
+}
+
+function handleXVideo(url) {
+  if (typeof url !== 'string' || discoveredUrls.has(url) ||
+      !/^https:\/\/video\.twimg\.com\/(?:(?:ext_tw_video|amplify_video)\/\d+\/(?:pu\/)?vid\/(?:\w+\/)?\d+x\d+\/|tweet_video\/)[\w-]+\.mp4(?:\?|$)/.test(url)) return;
+  discoveredUrls.add(url);
+  const mediaId = url.match(/\/(?:ext_tw_video|amplify_video)\/(\d+)\//)?.[1];
+  const poster = mediaId && Array.from(document.querySelectorAll('video')).find(video =>
+    video.poster.startsWith('https://pbs.twimg.com/') && video.poster.includes('_thumb/' + mediaId + '/'))?.poster;
+  const [, width, height] = url.match(/\/(\d+)x(\d+)\//) || [];
+  recordDynamicImage({url, type: 'video', poster, filename: filenameFromUrl(url, 'video.mp4'),
+    alt: width ? 'X video · MP4 · ' + width + '×' + height : 'X video · MP4',
+    width: Number(width) || null, height: Number(height) || null});
+}
+
 /**
  * Handle a dynamically loaded video stream (.m3u8) from the network
  */
 function handleDynamicStream(url) {
+  // X also requests separate audio and video sub-playlists. Keep only the master.
+  if (/^https:\/\/video\.twimg\.com\/.*\/pl\/[^/?]+\//.test(url)) return;
   if (discoveredUrls.has(url)) {
     return;
   }
@@ -319,7 +343,7 @@ function handleDynamicStream(url) {
 function recordDynamicImage(image) {
   dynamicImageObjs.push(image);
   if (!allImagesCache.some(item => item.url === image.url)) allImagesCache.push(image);
-  if ((image.type === 'stream' ||
+  if ((image.type === 'video' || image.type === 'stream' ||
        (image.width >= domainSettings.minWidth && image.height >= domainSettings.minHeight)) &&
       !currentFilteredImages.some(item => item.url === image.url)) {
     currentFilteredImages.push(image);
@@ -1400,8 +1424,16 @@ function _createImageItemElement(image, isIgnored, alreadyUploaded) {
   // Check if the image URL is problematic before trying to load it
   if (image.url && typeof image.url === 'string') {
     // If it's a stream, don't try to load it as an image
-    if (image.type === 'stream' || image.url.includes('.m3u8')) {
-      showPlaceholder("🎥 HLS Video Stream");
+    if (image.type === 'video' || image.type === 'stream' || image.url.includes('.m3u8')) {
+      if (image.poster) {
+        const preview = document.createElement('img');
+        preview.style.cssText = 'width:100%;height:100%;object-fit:contain';
+        preview.onerror = () => showPlaceholder('▶ MP4 video');
+        preview.src = image.poster;
+        thumbnail.appendChild(preview);
+      } else {
+        showPlaceholder(image.type === 'video' ? '▶ MP4 video' : 'HLS playlist only (.m3u8)');
+      }
       
       imgContainer.appendChild(checkbox);
       imgContainer.appendChild(thumbnailContainer);
@@ -1431,7 +1463,7 @@ function _createImageItemElement(image, isIgnored, alreadyUploaded) {
         pointer-events: none;
       `;
       
-      let displayText = image.filename ? image.filename.substring(0, 20) + '...' : 'stream.m3u8';
+      const displayText = image.filename || 'stream.m3u8';
       dimensionsInfo.textContent = displayText;
       
       imgContainer.appendChild(info);
@@ -1680,7 +1712,7 @@ function scheduleUpdateImageList() {
   }, 150);
 }
 
-const imageRowFields = ['type', 'alt', 'filename', 'width', 'height', 'naturalWidth',
+const imageRowFields = ['type', 'poster', 'alt', 'filename', 'width', 'height', 'naturalWidth',
   'naturalHeight', 'element', 'className', 'bgSize'];
 
 function updateImageList(filteredImages) {
@@ -1688,6 +1720,15 @@ function updateImageList(filteredImages) {
   const imageList = container?.querySelector('#image-list');
   if (!imageList) return;
 
+  // Keep a playlist available when X exposes no progressive rendition.
+  const xMediaId = url => url.match(/^https:\/\/video\.twimg\.com\/(?:ext_tw_video|amplify_video)\/(\d+)\//)?.[1];
+  const directIds = new Set(filteredImages.filter(item => item.type === 'video')
+    .map(item => xMediaId(item.url)).filter(Boolean));
+  if (directIds.size) {
+    filteredImages = filteredImages.filter(item => item.type !== 'stream' || !directIds.has(xMediaId(item.url)));
+  }
+  const priority = image => image.type === 'video' ? 0 : image.type === 'stream' ? 1 : 2;
+  filteredImages = [...filteredImages].sort((a, b) => priority(a) - priority(b));
   currentFilteredImages = filteredImages;
   const count = String(filteredImages.length);
   if (container.getAttribute('data-images-count') !== count) {
@@ -2501,6 +2542,7 @@ function captureGallery(config, mode, {allowEmpty = false} = {}) {
       node.getAttribute('data-src') || node.currentSrc || node.getAttribute('src') || node.getAttribute('href'));
   } else {
     urls = selectedRenderedImages(document.querySelector('#image-selector-container #image-list'))
+      .filter(image => image.type !== 'video' && image.type !== 'stream')
       .map(image => image.url);
   }
   if (mode === 'site' && config?.product?.originalImageUrlPattern) {
@@ -3030,6 +3072,7 @@ setTimeout(async () => {
 
 // Share the panel entry point between Chrome's toolbar and a page-level shortcut.
 function openImageSelector(sendResponse = () => {}) {
+  discoverXVideos();
   const existingContainer = document.getElementById('image-selector-container');
   if (existingContainer) {
     sendResponse({success: true, count: parseInt(existingContainer.getAttribute('data-images-count') || '0')});
@@ -3045,6 +3088,14 @@ function openImageSelector(sendResponse = () => {}) {
   });
   return true;
 }
+
+window.addEventListener('page-image-saver-x-ready', () => {
+  if (document.getElementById('image-selector-container')) discoverXVideos();
+});
+
+document.addEventListener('playing', event => {
+  if (event.target.tagName === 'VIDEO' && document.getElementById('image-selector-container')) discoverXVideos();
+}, true);
 
 // Browser automation can send this shortcut to the page even when it cannot
 // operate Chrome's extension toolbar or its browser-level shortcut.
@@ -3149,6 +3200,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       handleDynamicImage(message.url);
     }
     try { sendResponse({received: true}); } catch (e) {}
+    return true;
+  } else if (message.action === 'dynamicXVideo') {
+    handleXVideo(message.url);
+    sendResponse({received: true});
     return true;
   } else if (message.action === 'dynamicStreamLoaded') {
     handleDynamicStream(message.url);
