@@ -302,6 +302,7 @@ let xNavigationRevision = 0;
 let xPlayers = [];
 const xOldPlayers = new WeakMap();
 const xCandidates = new Map();
+const xPendingPlaylists = new Set();
 
 function xPlayerIdentity(player) {
   return player.poster || normalizeImageUrl(player.src);
@@ -321,6 +322,7 @@ function syncXPlayers() {
     xPageUrl = url;
     xNavigationRevision++;
     xCandidates.clear();
+    xPendingPlaylists.clear();
     xPlayers = [];
     xPlayerRevision++;
   }
@@ -344,6 +346,8 @@ function syncXPlayers() {
     if (!players.some(player => player.element === candidate.player.element &&
         xPlayerIdentity(player) === xPlayerIdentity(candidate.player))) xCandidates.delete(id);
   }
+  // Network completion can precede the player or its poster.
+  for (const pending of xPendingPlaylists) recordXVideo({url: pending, source: 'network'});
   return true;
 }
 
@@ -378,7 +382,14 @@ function recordXVideo(candidate) {
     if (source === 'graphql') return Boolean(poster && xPosterKey(poster) === player.poster);
     return posterId === mediaId || normalizeImageUrl(player.src) === normalizeImageUrl(url);
   });
-  if (!player) return;
+  if (!player) {
+    if (!direct && source === 'network') {
+      xPendingPlaylists.add(url);
+      if (xPendingPlaylists.size > 64) xPendingPlaylists.delete(xPendingPlaylists.values().next().value);
+    }
+    return;
+  }
+  xPendingPlaylists.delete(url);
   const [, width, height] = url.match(/\/(\d+)x(\d+)\//) || [];
   const image = {url, type: direct ? 'video' : 'stream', poster: player.element.poster,
     xMediaId: mediaId, filename: filenameFromUrl(url, direct ? 'video.mp4' : 'stream.m3u8'),
@@ -393,7 +404,13 @@ function recordXVideo(candidate) {
 }
 
 function withCurrentXVideos(images) {
-  if (!xVideoOrigin) return images;
+  if (!xVideoOrigin) {
+    // Save Page and the pane must use the same fallback for embedded X media.
+    const directIds = new Set(images.filter(item => item.type === 'video')
+      .map(item => xMediaId(item.url)).filter(Boolean));
+    return directIds.size ? images.filter(item =>
+      item.type !== 'stream' || !directIds.has(xMediaId(item.url))) : images;
+  }
   syncXPlayers();
   return [...images.filter(image => image.type !== 'video' && image.type !== 'stream'),
     ...Array.from(xCandidates.values(), candidate => candidate.image)];
@@ -1856,13 +1873,6 @@ function updateImageList(filteredImages) {
   if (!imageList) return;
 
   filteredImages = withCurrentXVideos(filteredImages);
-  // Keep the existing playlist fallback for non-X pages with embedded X media.
-  const embeddedMediaId = url => url.match(/^https:\/\/video\.twimg\.com\/(?:ext_tw_video|amplify_video)\/(\d+)\//)?.[1];
-  const directIds = new Set(filteredImages.filter(item => item.type === 'video')
-    .map(item => embeddedMediaId(item.url)).filter(Boolean));
-  if (directIds.size) {
-    filteredImages = filteredImages.filter(item => item.type !== 'stream' || !directIds.has(embeddedMediaId(item.url)));
-  }
   const priority = image => image.type === 'video' ? 0 : image.type === 'stream' ? 1 : 2;
   filteredImages = [...filteredImages].sort((a, b) => priority(a) - priority(b));
   currentFilteredImages = filteredImages;

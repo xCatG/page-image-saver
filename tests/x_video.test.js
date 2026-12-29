@@ -25,7 +25,7 @@ test('videos precede images on initial render and late arrival without resetting
   const scope = {
     document: {getElementById: () => container}, renderedImageRows,
     ignoredImageUrls: new Set(), alreadyUploadedUrls: new Set(), normalizeImageUrl: url => url,
-    withCurrentXVideos: images => images,
+    location: {origin: 'https://example.org'},
     _createImageItemElement(image, isIgnored, alreadyUploaded) {
       const row = {
         get nextElementSibling() { return rows[rows.indexOf(this) + 1] ?? null; },
@@ -36,6 +36,8 @@ test('videos precede images on initial render and late arrival without resetting
     }
   };
   const source = read('content_script.js');
+  vm.runInNewContext(source.slice(source.indexOf('const xVideoOrigin'),
+    source.indexOf('function handleXVideo(')), scope);
   vm.runInNewContext(source.slice(source.indexOf('const imageRowFields'),
     source.indexOf('function showStatusMessage(')), scope);
   const first = {type: 'img', url: 'https://example.org/a.jpg'};
@@ -53,6 +55,7 @@ test('videos precede images on initial render and late arrival without resetting
   const playlist = {...stream, url: 'https://video.twimg.com/ext_tw_video/123/pu/pl/master.m3u8'};
   scope.updateImageList([first, playlist, second]);
   assert.deepEqual(order(), [playlist, first, second]);
+  assert.deepEqual(scope.withCurrentXVideos([first, playlist, second, video]), [first, second, video]);
   scope.updateImageList([first, playlist, second, video]);
   assert.deepEqual(order(), [video, first, second]);
 });
@@ -176,5 +179,21 @@ test('X discards results across SPA navigations, replaced players and changed po
   await fourth;
   assert.deepEqual(urls(), [mp4]);
   replaceVideos([]);
+  assert.deepEqual(urls(), []);
+});
+
+test('early X master waits for its player and is forgotten after navigation', () => {
+  const {sandbox, replaceVideos, urls} = contentScope();
+  replaceVideos([]);
+  sandbox.handleDynamicStream(playlist);
+  assert.deepEqual(urls(), []);
+  replaceVideos([player(456)]);
+  assert.deepEqual(urls(), []);
+  replaceVideos([player(123)]);
+  assert.deepEqual(urls(), [playlist]);
+  sandbox.handleXVideo(mp4);
+  assert.deepEqual(urls(), [mp4]);
+  sandbox.location.href = 'https://x.com/user/status/200';
+  replaceVideos([player(123)]);
   assert.deepEqual(urls(), []);
 });
