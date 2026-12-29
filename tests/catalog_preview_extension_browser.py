@@ -22,7 +22,7 @@ LISE_HTML = (ROOT / "tests/fixtures/lisecharmel-product.html").read_text()
 EMPREINTE_URL = "https://www.empreinte.eu/in/fr/soutiens-gorge/old-product.html"
 MISSING_CONFIG = "www.lisecharmel.com.json"
 RUNTIME_FILES = (
-    "manifest.json", "background.js", "extension_helpers.js", "receiver_transport.js",
+    "manifest.json", "x_video.js", "background.js", "extension_helpers.js", "receiver_transport.js",
     "takeover_runner.js", "content_script.js", "screenshot.js", "lisecharmel_gallery.js",
     "settings.html", "settings.js", "icons/16.png", "icons/48.png", "icons/128.png",
 )

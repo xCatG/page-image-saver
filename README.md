@@ -106,6 +106,17 @@ Gold selection remains manual. This preset does not install or invoke `lingerie_
 4. Select the images you want to save
 5. Click "Save Selected"
 
+### Saving X videos
+
+Open an X post and press Alt+Shift+P. The highest-bitrate direct MP4 matched to
+each player appears above images. If needed, start playback with the pane open.
+Select the MP4 and click **Save Selected**. Reload open X tabs after updating
+the extension so it can see the post response as the page loads.
+
+The extension reads video URLs from X's own page responses and detects direct
+MP4 requests to video.twimg.com. It does not assemble HLS fragments. A row
+labeled **HLS playlist only** saves a playlist, not an offline video.
+
 ### Taking Screenshots
 
 1. Navigate to any web page

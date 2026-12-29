@@ -55,9 +55,10 @@ function runSaveQueue(statusByName, selectedNames, {sourceUrl = 'https://shop.ex
         fetches.push({url, method: options.method || 'GET'});
         const name = new URL(url).pathname.slice(1, -4);
         const status = statusByName[url] || statusByName[name] || 200;
-        return {ok: status === 200, status, statusText: status === 404 ? '<fixture>' : '',
+        return {ok: status >= 200 && status < 300, status, statusText: status === 404 ? '<fixture>' : '',
           blob: async () => {
-            assert.equal(status, 200);
+            assert.ok(status === 200 || status === 206);
+            if (url.endsWith('.mp4')) return new Blob(['fixture video'], {type: 'video/mp4'});
             if (name === 'tiny') return new Blob(['x'], {type: 'image/jpeg'});
             return new Blob(['fixture bytes'], {type: name === 'html' ? 'text/html' : 'image/jpeg'});
           }};
@@ -185,4 +186,23 @@ test('a stop releases the failed rendition and the unattempted alias in its grou
   assert.deepEqual(Array.from(message.failedUrls), [large]);
   assert.deepEqual(Array.from(message.unattemptedUrls), [small]);
   assert.deepEqual([...state], []);
+});
+
+test('manual X video saves the MP4 and sidecar and rejects an HTML response', async () => {
+  const url = 'https://video.twimg.com/tweet_video/example.mp4';
+  const images = [{type: 'video', url}, {type: 'video', url: imageUrl('html')}];
+  const {completion, saved} = runSaveQueue({}, [], {sourceUrl: 'https://x.com/example/status/123', images});
+  assert.equal((await completion).count, 1);
+  assert.deepEqual(saved.map(item => item.filename), ['tweet_video/example.mp4', 'tweet_video/example.json']);
+  assert.equal(await saved[0].blob.text(), 'fixture video');
+  assert.equal(JSON.parse(await saved[1].blob.text()).contentType, 'video/mp4');
+});
+
+test('a playback range is not a complete MP4 download', async () => {
+  const url = 'https://video.twimg.com/tweet_video/partial.mp4';
+  const {completion, saved, logs} = runSaveQueue({[url]: 206}, [],
+    {sourceUrl: 'https://x.com/example/status/123', images: [{type: 'video', url}]});
+  assert.equal((await completion).count, 0);
+  assert.deepEqual(saved, []);
+  assert.match(logs[0][1].message, /HTTP 206/);
 });
