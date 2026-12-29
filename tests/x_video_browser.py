@@ -14,9 +14,10 @@ MP4 = "https://video.twimg.com/amplify_video/{}/vid/avc1/{}x1280/{}-{}.mp4?tag=1
 
 def intercept(route):
     if route.request.resource_type == "document":
+        preload = "" if "?xhr" in route.request.url else "<script>fetch('/i/api/graphql/id/TweetDetail')</script>"
         route.fulfill(content_type="text/html", body=f"""
             <video poster="{POSTER.format(123)}?format=jpg"></video>
-            <script>fetch('/i/api/graphql/id/TweetDetail')</script>
+            {preload}
         """)
     elif "graphql" in route.request.url:
         route.fulfill(json={"data": [{
@@ -43,7 +44,6 @@ def check_save(context, downloads):
                 {headers: {'Content-Type': 'video/mp4'}}))
             : original(url, ...args);
     }""")
-    context.route("**/*", intercept)
     page = context.new_page()
     context.new_cdp_session(page).send("Browser.setDownloadBehavior", {
         "behavior": "default",
@@ -75,6 +75,38 @@ def check_save(context, downloads):
     print("PASS one MP4 after navigation, 16384 matching bytes, correct source in sidecar")
 
 
+def check_xhr_upgrade(context, response_type):
+    page = context.new_page()
+    page.goto(f"https://x.com/example/status/123?xhr={response_type}")
+    page.bring_to_front()
+    page.keyboard.press("Control+Alt+Shift+i")
+    page.locator("#image-list").wait_for(state="attached", timeout=5000)
+    # Deliver the same completion message as a master playlist request, without
+    # relying on Chromium's webRequest behavior for intercepted responses.
+    context.service_workers[0].evaluate("""async url => {
+        const [tab] = await chrome.tabs.query({url});
+        await chrome.tabs.sendMessage(tab.id, {
+            action: 'dynamicStreamLoaded',
+            url: 'https://video.twimg.com/amplify_video/123/pl/master.m3u8'
+        });
+    }""", page.url)
+    rows = page.locator("#image-list > div")
+    rows.filter(has_text="master.m3u8").first.wait_for(timeout=5000)
+    assert rows.count() == 1, rows.all_inner_texts()
+    assert "HLS playlist only" in rows.first.inner_text()
+    page.evaluate("""responseType => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', '/i/api/graphql/id/TweetDetail');
+        xhr.responseType = responseType;
+        xhr.send();
+    }""", response_type)
+    rows.filter(has_text="123-720.mp4").first.wait_for(timeout=5000)
+    assert rows.count() == 1, rows.all_inner_texts()
+    assert "master.m3u8" not in rows.first.inner_text()
+    print(f"PASS XHR {response_type} upgraded playlist to highest-bitrate MP4")
+    page.close()
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as tmp, sync_playwright() as pw:
         profile = Path(tmp) / "profile" / "Default"
@@ -87,6 +119,9 @@ if __name__ == "__main__":
             args=[f"--disable-extensions-except={ROOT}", f"--load-extension={ROOT}",
                   "--disable-background-networking"])
         try:
+            context.route("**/*", intercept)
             check_save(context, Path(tmp) / "downloads")
+            for response_type in ("text", "json"):
+                check_xhr_upgrade(context, response_type)
         finally:
             context.close()

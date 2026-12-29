@@ -393,7 +393,7 @@ function recordXVideo(candidate) {
   const [, width, height] = url.match(/\/(\d+)x(\d+)\//) || [];
   const image = {url, type: direct ? 'video' : 'stream', poster: player.element.poster,
     xMediaId: mediaId, filename: filenameFromUrl(url, direct ? 'video.mp4' : 'stream.m3u8'),
-    alt: direct ? width ? 'X video · MP4 · ' + width + '×' + height : 'X video · MP4' : 'HLS Video Stream (.m3u8)',
+    alt: direct ? width ? 'X video · MP4 · ' + width + '×' + height : 'X video · MP4' : 'HLS playlist only (.m3u8)',
     width: Number(width) || null, height: Number(height) || null};
   const rank = source === 'graphql' ? 2 : direct ? 1 : 0;
   const quality = rank === 2 ? Number(bitrate) || 0 : (image.width || 0) * (image.height || 0);
@@ -1577,14 +1577,15 @@ function _createImageItemElement(image, isIgnored, alreadyUploaded) {
   if (image.url && typeof image.url === 'string') {
     // If it's a stream, don't try to load it as an image
     if (image.type === 'video' || image.type === 'stream' || image.url.includes('.m3u8')) {
+      const placeholder = image.type === 'video' ? '▶ MP4 video' : 'HLS playlist only (.m3u8)';
       if (image.poster) {
         const preview = document.createElement('img');
         preview.style.cssText = 'width:100%;height:100%;object-fit:contain';
-        preview.onerror = () => showPlaceholder('▶ MP4 video');
+        preview.onerror = () => showPlaceholder(placeholder);
         preview.src = image.poster;
         thumbnail.appendChild(preview);
       } else {
-        showPlaceholder(image.type === 'video' ? '▶ MP4 video' : 'HLS playlist only (.m3u8)');
+        showPlaceholder(placeholder);
       }
       
       imgContainer.appendChild(checkbox);

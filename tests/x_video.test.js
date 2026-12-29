@@ -197,3 +197,17 @@ test('early X master waits for its player and is forgotten after navigation', ()
   replaceVideos([player(123)]);
   assert.deepEqual(urls(), []);
 });
+
+test('X matches a changed thumbnail by MP4 media ID and rejects a mismatched player', async () => {
+  const response = {ok: true, url: 'https://x.com/i/api/graphql/id/TweetDetail',
+    clone: () => ({text: async () => JSON.stringify({media: [{
+      media_url_https: 'https://pbs.twimg.com/ext_tw_video_thumb/123/pu/img/original.jpg',
+      video_info: {variants: [{content_type: 'video/mp4', url: mp4, bitrate: 900000}]}
+    }]})})};
+  const window = {fetch: async () => response, dispatchEvent() {}};
+  const document = {querySelectorAll: () => [player(123), player(456)]};
+  vm.runInNewContext(read('x_video.js'), {window, document, Event});
+  await window.fetch(response.url);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(Array.from(window.pageImageSaverXVideos(), item => item.url), [mp4]);
+});
