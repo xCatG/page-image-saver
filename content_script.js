@@ -288,17 +288,125 @@ function probeOrdinaryImage(url, recordDimensions, retry = true) {
   imgEl.src = url;
 }
 
+const xVideoOrigin = location.origin === 'https://x.com';
+const xDirectVideo = /^https:\/\/video\.twimg\.com\/(?:(?:ext_tw_video|amplify_video)\/\d+\/(?:pu\/)?vid\/(?:\w+\/)?\d+x\d+\/|tweet_video\/)[\w-]+\.mp4(?:\?|$)/;
+const xMasterPlaylist = /^https:\/\/video\.twimg\.com\/(?:ext_tw_video|amplify_video)\/\d+\/(?:pu\/)?pl\/[\w-]+\.m3u8(?:\?|$)/;
+const xPosterKey = poster => normalizeImageUrl(poster).replace(/\.(?:jpe?g|png|webp)$/i, '');
+const xMediaId = url => url.match(/^https:\/\/video\.twimg\.com\/(?:ext_tw_video|amplify_video)\/(\d+)\//)?.[1] ||
+  url.match(/^https:\/\/video\.twimg\.com\/tweet_video\/([\w-]+)\.mp4(?:\?|$)/)?.[1];
+const xPosterId = poster => poster.match(/^https:\/\/pbs\.twimg\.com\/(?:ext_tw_video|amplify_video)_thumb\/(\d+)\//)?.[1] ||
+  poster.match(/^https:\/\/pbs\.twimg\.com\/tweet_video_thumb\/([\w-]+)(?:\?|\.|$)/)?.[1];
+let xPageUrl = '';
+let xPlayerRevision = 0;
+let xNavigationRevision = 0;
+let xPlayers = [];
+const xOldPlayers = new WeakMap();
+const xCandidates = new Map();
+
+function xPlayerIdentity(player) {
+  return player.poster || normalizeImageUrl(player.src);
+}
+
+// Opening the same post's video modal or changing its query keeps its player.
+function xRoute() {
+  return location.href.match(/^[^?#]+?\/status\/\d+/)?.[0] || location.href.split(/[?#]/)[0];
+}
+
+function syncXPlayers() {
+  if (!xVideoOrigin) return false;
+  const url = xRoute();
+  const routeChanged = xPageUrl !== url;
+  if (routeChanged) {
+    for (const player of xPlayers) xOldPlayers.set(player.element, xPlayerIdentity(player));
+    xPageUrl = url;
+    xNavigationRevision++;
+    xCandidates.clear();
+    xPlayers = [];
+    xPlayerRevision++;
+  }
+  const players = Array.from(document.querySelectorAll('video'), element => ({
+    element, poster: xPosterKey(element.poster), src: element.currentSrc
+  })).filter(player => {
+    const oldIdentity = xOldPlayers.get(player.element);
+    if (oldIdentity === xPlayerIdentity(player)) return false;
+    xOldPlayers.delete(player.element);
+    return true;
+  });
+  const changed = players.length !== xPlayers.length || players.some((player, i) => {
+    const previous = xPlayers[i];
+    return previous.element !== player.element || previous.poster !== player.poster || previous.src !== player.src;
+  });
+  if (!changed) return routeChanged;
+  xPlayers = players;
+  xPlayerRevision++;
+  // Keep a rendition only while the same player represents the same media.
+  for (const [id, candidate] of xCandidates) {
+    if (!players.some(player => player.element === candidate.player.element &&
+        xPlayerIdentity(player) === xPlayerIdentity(candidate.player))) xCandidates.delete(id);
+  }
+  return true;
+}
+
 function discoverXVideos() {
-  if (location.origin !== 'https://x.com') return;
-  chrome.runtime.sendMessage({action: 'collectXVideos'}, urls => {
-    if (chrome.runtime.lastError || !Array.isArray(urls)) return;
-    for (const url of urls) handleXVideo(url);
+  if (!xVideoOrigin) return Promise.resolve();
+  syncXPlayers();
+  const revision = xPlayerRevision;
+  // Remove stale rows immediately, including when the collector returns no media.
+  scheduleUpdateImageList();
+  return new Promise(resolve => {
+    chrome.runtime.sendMessage({action: 'collectXVideos'}, candidates => {
+      syncXPlayers();
+      if (!chrome.runtime.lastError && revision === xPlayerRevision && Array.isArray(candidates)) {
+        for (const candidate of candidates) recordXVideo(candidate);
+      }
+      scheduleUpdateImageList();
+      resolve();
+    });
   });
 }
 
+function recordXVideo(candidate) {
+  const {url, source, bitrate, poster} = candidate || {};
+  if (typeof url !== 'string') return;
+  const direct = xDirectVideo.test(url);
+  if (!direct && !xMasterPlaylist.test(url)) return;
+  const mediaId = xMediaId(url);
+  if (!mediaId) return;
+  const player = xPlayers.find(player => {
+    const posterId = xPosterId(player.poster);
+    if (posterId && posterId !== mediaId) return false;
+    if (source === 'graphql') return Boolean(poster && xPosterKey(poster) === player.poster);
+    return posterId === mediaId || normalizeImageUrl(player.src) === normalizeImageUrl(url);
+  });
+  if (!player) return;
+  const [, width, height] = url.match(/\/(\d+)x(\d+)\//) || [];
+  const image = {url, type: direct ? 'video' : 'stream', poster: player.element.poster,
+    xMediaId: mediaId, filename: filenameFromUrl(url, direct ? 'video.mp4' : 'stream.m3u8'),
+    alt: direct ? width ? 'X video · MP4 · ' + width + '×' + height : 'X video · MP4' : 'HLS Video Stream (.m3u8)',
+    width: Number(width) || null, height: Number(height) || null};
+  const rank = source === 'graphql' ? 2 : direct ? 1 : 0;
+  const quality = rank === 2 ? Number(bitrate) || 0 : (image.width || 0) * (image.height || 0);
+  const previous = xCandidates.get(mediaId);
+  if (previous && (previous.rank > rank || previous.rank === rank && previous.quality >= quality)) return;
+  xCandidates.set(mediaId, {image, player, rank, quality});
+  scheduleUpdateImageList();
+}
+
+function withCurrentXVideos(images) {
+  if (!xVideoOrigin) return images;
+  syncXPlayers();
+  return [...images.filter(image => image.type !== 'video' && image.type !== 'stream'),
+    ...Array.from(xCandidates.values(), candidate => candidate.image)];
+}
+
 function handleXVideo(url) {
+  if (xVideoOrigin) {
+    if (syncXPlayers()) scheduleUpdateImageList();
+    recordXVideo({url, source: 'network'});
+    return;
+  }
   if (typeof url !== 'string' || discoveredUrls.has(url) ||
-      !/^https:\/\/video\.twimg\.com\/(?:(?:ext_tw_video|amplify_video)\/\d+\/(?:pu\/)?vid\/(?:\w+\/)?\d+x\d+\/|tweet_video\/)[\w-]+\.mp4(?:\?|$)/.test(url)) return;
+      !xDirectVideo.test(url)) return;
   discoveredUrls.add(url);
   const mediaId = url.match(/\/(?:ext_tw_video|amplify_video)\/(\d+)\//)?.[1];
   const poster = mediaId && Array.from(document.querySelectorAll('video')).find(video =>
@@ -313,6 +421,11 @@ function handleXVideo(url) {
  * Handle a dynamically loaded video stream (.m3u8) from the network
  */
 function handleDynamicStream(url) {
+  if (xVideoOrigin) {
+    if (syncXPlayers()) scheduleUpdateImageList();
+    recordXVideo({url, source: 'network'});
+    return;
+  }
   // X also requests separate audio and video sub-playlists. Keep only the master.
   if (/^https:\/\/video\.twimg\.com\/.*\/pl\/[^/?]+\//.test(url)) return;
   if (discoveredUrls.has(url)) {
@@ -691,6 +804,7 @@ function findAllImages() {
         return true;
     });
 
+    allImages = withCurrentXVideos(allImages);
     allImagesCache = [...allImages];
 
     // Filter by size using domain settings
@@ -1109,6 +1223,9 @@ updateImageList(images);
 
     try {
       btn.disabled = true;
+      syncXPlayers();
+      const saveRoute = xNavigationRevision;
+      const saveUrl = location.href;
       setStatus('Scrolling...');
 
       const MAX_SCROLL_ROUNDS = 20;
@@ -1131,6 +1248,10 @@ updateImageList(images);
       await new Promise(r => setTimeout(r, 500));
 
       setStatus('Scanning...');
+      if (xVideoOrigin) {
+        await discoverXVideos();
+        if (saveRoute !== xNavigationRevision || saveUrl !== location.href) throw new Error('Page changed during scan');
+      }
       const allImages = findAllImages().filter(
         img => !ignoredImageUrls.has(normalizeImageUrl(img.url))
       );
@@ -1162,6 +1283,16 @@ updateImageList(images);
 
   document.getElementById('save-selected-btn').addEventListener('click', async () => {
     const saveBtn = document.getElementById('save-selected-btn');
+    if (xVideoOrigin) {
+      syncXPlayers();
+      const route = xNavigationRevision;
+      await discoverXVideos();
+      updateImageList(currentFilteredImages);
+      if (route !== xNavigationRevision) {
+        showStatusMessage('Page changed during scan.', 'error');
+        return;
+      }
+    }
     const selectedImages = selectedRenderedImages(imageList);
     
     if (selectedImages.length > 0) {
@@ -1287,9 +1418,13 @@ function saveImageSizeFilter() {
   showStatusMessage(`Settings saved for ${currentDomain}`, 'success');
 }
 
+function imageSelectionKey(image) {
+  return image.xMediaId ? 'x-video:' + image.xMediaId : image.url;
+}
+
 function setImageSelected(item, checked) {
   item.checkbox.checked = checked;
-  imageSelections.set(item.image.url, {checked, whileIgnored: item.isIgnored});
+  imageSelections.set(imageSelectionKey(item.image), {checked, whileIgnored: item.isIgnored, url: item.image.url});
 }
 
 function selectedRenderedImages(imageList) {
@@ -1358,7 +1493,7 @@ function _createImageItemElement(image, isIgnored, alreadyUploaded) {
   // Create checkbox for selection
   const checkbox = document.createElement('input');
   checkbox.type = 'checkbox';
-  const choice = imageSelections.get(image.url);
+  const choice = imageSelections.get(imageSelectionKey(image));
   checkbox.checked = isIgnored ? !!(choice?.whileIgnored && choice.checked) : choice?.checked ?? true;
   const item = {image, checkbox, isIgnored, alreadyUploaded};
   renderedImageRows.set(imgContainer, item);
@@ -1686,8 +1821,8 @@ function _createImageItemElement(image, isIgnored, alreadyUploaded) {
         list = list.filter(u => normalizeImageUrl(u) !== normalized);
         ignoredImageUrls.delete(normalized);
         // Reset ignored overrides before a future ignore of this URL family.
-        for (const [url, selection] of imageSelections) {
-          if (selection.whileIgnored && normalizeImageUrl(url) === normalized) selection.whileIgnored = false;
+        for (const selection of imageSelections.values()) {
+          if (selection.whileIgnored && normalizeImageUrl(selection.url) === normalized) selection.whileIgnored = false;
         }
       } else {
         if (!list.includes(normalized)) list.push(normalized);
@@ -1720,12 +1855,13 @@ function updateImageList(filteredImages) {
   const imageList = container?.querySelector('#image-list');
   if (!imageList) return;
 
-  // Keep a playlist available when X exposes no progressive rendition.
-  const xMediaId = url => url.match(/^https:\/\/video\.twimg\.com\/(?:ext_tw_video|amplify_video)\/(\d+)\//)?.[1];
+  filteredImages = withCurrentXVideos(filteredImages);
+  // Keep the existing playlist fallback for non-X pages with embedded X media.
+  const embeddedMediaId = url => url.match(/^https:\/\/video\.twimg\.com\/(?:ext_tw_video|amplify_video)\/(\d+)\//)?.[1];
   const directIds = new Set(filteredImages.filter(item => item.type === 'video')
-    .map(item => xMediaId(item.url)).filter(Boolean));
+    .map(item => embeddedMediaId(item.url)).filter(Boolean));
   if (directIds.size) {
-    filteredImages = filteredImages.filter(item => item.type !== 'stream' || !directIds.has(xMediaId(item.url)));
+    filteredImages = filteredImages.filter(item => item.type !== 'stream' || !directIds.has(embeddedMediaId(item.url)));
   }
   const priority = image => image.type === 'video' ? 0 : image.type === 'stream' ? 1 : 2;
   filteredImages = [...filteredImages].sort((a, b) => priority(a) - priority(b));
@@ -3089,13 +3225,29 @@ function openImageSelector(sendResponse = () => {}) {
   return true;
 }
 
-window.addEventListener('page-image-saver-x-ready', () => {
-  if (document.getElementById('image-selector-container')) discoverXVideos();
-});
-
-document.addEventListener('playing', event => {
-  if (event.target.tagName === 'VIDEO' && document.getElementById('image-selector-container')) discoverXVideos();
-}, true);
+if (xVideoOrigin) {
+  syncXPlayers();
+  const scanChangedPlayers = () => {
+    syncXPlayers();
+    if (document.getElementById('image-selector-container')) discoverXVideos();
+  };
+  const xPlayerObserver = new MutationObserver(records => {
+    if (xRoute() !== xPageUrl || records.some(record =>
+      record.target.tagName === 'VIDEO' ||
+      [...record.addedNodes, ...record.removedNodes].some(node => node.tagName === 'VIDEO' || node.querySelector?.('video')))) {
+      scanChangedPlayers();
+    }
+  });
+  xPlayerObserver.observe(document.documentElement, {childList: true, subtree: true,
+    attributes: true, attributeFilter: ['poster', 'src']});
+  window.addEventListener('popstate', scanChangedPlayers);
+  window.addEventListener('page-image-saver-x-ready', () => {
+    if (document.getElementById('image-selector-container')) discoverXVideos();
+  });
+  document.addEventListener('playing', event => {
+    if (event.target.tagName === 'VIDEO') discoverXVideos();
+  }, true);
+}
 
 // Browser automation can send this shortcut to the page even when it cannot
 // operate Chrome's extension toolbar or its browser-level shortcut.

@@ -784,10 +784,14 @@ chrome.webRequest.onCompleted.addListener((details) => {
           // No receiver in tab (content script not loaded); ignore
         }
       });
-    } else if (details.url.startsWith('https://video.twimg.com/') &&
-               /\.mp4(?:\?|$)/i.test(details.url) && [200, 206].includes(details.statusCode)) {
-      chrome.tabs.sendMessage(details.tabId, {action: 'dynamicXVideo', url: details.url},
-        () => void chrome.runtime.lastError);
+    } else if (details.url.startsWith('https://video.twimg.com/')) {
+      // A delayed completion from a previous page must not populate a new tab document.
+      if (!details.documentId || ![200, 206].includes(details.statusCode)) return;
+      const extension = details.url.match(/\.(mp4|m3u8)(?:\?|$)/i)?.[1];
+      if (!extension) return;
+      const action = extension.toLowerCase() === 'mp4' ? 'dynamicXVideo' : 'dynamicStreamLoaded';
+      chrome.tabs.sendMessage(details.tabId, {action, url: details.url},
+        {documentId: details.documentId}, () => void chrome.runtime.lastError);
     } else if (details.url.includes('.m3u8')) {
       // It's an HLS stream
       chrome.tabs.sendMessage(details.tabId, {
@@ -1720,7 +1724,8 @@ async function processImagesInBatches(images, sourceInfo, tabId) {
 async function processImage(image, sourceInfo) {
   try {
     // Download the image
-    const imageBlob = await downloadImage(image.url);
+    const isVideo = image.type === 'video';
+    const imageBlob = await downloadImage(image.url, isVideo);
     
     // Check file size
     if (imageBlob.size < CONFIG.minFileSize) {
@@ -1735,7 +1740,6 @@ async function processImage(image, sourceInfo) {
 
     // Check if it's a valid image file (based on content type) or a video stream
     const isStream = image.type === 'stream' || image.url.includes('.m3u8') || imageBlob.type.includes('mpegurl');
-    const isVideo = image.type === 'video';
     if (isVideo ? !/^video\/mp4(?:;|$)/i.test(imageBlob.type) :
         !imageBlob.type.startsWith('image/') && !isStream) {
       console.log(`Skipping non-image content type (${imageBlob.type}): ${image.url}`);
@@ -1922,9 +1926,9 @@ function normalizeShopifyUrl(url) {
 }
 
 // Download an image as a blob
-async function downloadImage(url) {
+async function downloadImage(url, isVideo = false) {
   url = normalizeShopifyUrl(url);
-  const response = await fetch(url, {
+  const response = await fetch(url, isVideo ? {credentials: 'omit', redirect: 'error'} : {
     // Include credentials to handle images that require cookies
     credentials: 'include',
     // Add a user agent to avoid being blocked
@@ -1933,7 +1937,8 @@ async function downloadImage(url) {
     }
   });
   
-  if (!response.ok) {
+  // Playback may use ranges, but this full-file GET must return a complete video.
+  if (!response.ok || (isVideo && response.status !== 200)) {
     const statusText = response.statusText ? ` ${response.statusText}` : '';
     const error = new Error(`Failed to download image: HTTP ${response.status}${statusText}`);
     error.downloadHttpStatus = response.status;

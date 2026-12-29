@@ -134,7 +134,7 @@ function loadDiscovery({preloaded = true, images = [], listed = false,
 
   const acknowledgements = [];
   const scope = {
-    document, console, URL, discoveredUrls: new Set(), dynamicImageObjs: [],
+    document, console, URL, location: new URL(url), discoveredUrls: new Set(), dynamicImageObjs: [],
     window: {matchMedia: query => ({matches: query === '(max-width: 600px)'})},
     performance: {
       getEntriesByName: (name, type) => {
@@ -415,4 +415,24 @@ test('a missing page probe result releases the URL for a later discovery notific
   await acknowledgements[1];
   assert.equal(injections.length, 2);
   assert.equal(scope.dynamicImageObjs.length, 1);
+});
+
+test('X media completions target only the requesting document and skip failed requests', () => {
+  let complete;
+  const sent = [];
+  const event = {addListener() {}};
+  const chrome = {
+    webRequest: {onBeforeRedirect: event, onErrorOccurred: event,
+      onCompleted: {addListener(listener) { complete = listener; }}},
+    tabs: {sendMessage(tab, message, target) { sent.push([tab, message.action, target.documentId]); }}
+  };
+  vm.runInNewContext(background.slice(background.indexOf('function isTrackingPixel('),
+    background.indexOf('const settingsHelpers =')), {chrome});
+  const request = {tabId: 5, documentId: 'old', statusCode: 206, url: 'https://video.twimg.com/tweet_video/v.mp4?tag=1'};
+  complete(request);
+  complete({...request, url: 'https://video.twimg.com/amplify_video/1/pl/master.m3u8', statusCode: 200});
+  complete({...request, documentId: undefined});
+  complete({...request, statusCode: 403});
+  complete({...request, statusCode: 429});
+  assert.deepEqual(sent, [[5, 'dynamicXVideo', 'old'], [5, 'dynamicStreamLoaded', 'old']]);
 });
